@@ -237,6 +237,10 @@
     <span class="nav-group-label">排課作業</span>
     <nav id="nav-schedule"></nav>
   </div>
+  <div class="nav-group">
+    <span class="nav-group-label">跨學期</span>
+    <nav id="nav-pool"></nav>
+  </div>
 </div>
 
 <main>
@@ -317,6 +321,59 @@
         <span class="grade-pill" data-role="鐘點老師" onclick="filterTeacherRole('鐘點老師',this)">鐘點老師</span>
       </div>
       <table id="t-table" style="margin-top:12px"><thead><tr><th>姓名</th><th>職務</th><th>基本節數</th><th>超鐘點上限</th><th>偏好年段</th><th>已排節數</th><th>不可排課時段</th><th></th></tr></thead><tbody></tbody></table>
+    </div>
+  </div>
+
+  <!-- 老師人力庫（跨學期，不綁任何一個學期） -->
+  <div class="panel" data-panel="teacherpool">
+    <div class="card">
+      <h2>老師人力庫</h2>
+      <div class="hint">這裡的資料跨學期共用，不屬於任何一個學年度/學期。每學期的②教師設定可以從這裡勾選帶入，學期內調整不會自動回寫到這裡，除非你按「更新到人力庫」。<br>
+      備註：「預設專科教室」目前只是記錄用，還沒有接進排課引擎的教室分配邏輯（自然科學/美勞教室目前還是用姓名對照的舊方式）。</div>
+      <div class="row">
+        <button class="btn" onclick="saveTeacherPoolToCloud()">💾 儲存人力庫到雲端</button>
+        <button class="btn secondary" onclick="loadTeacherPool()">🔄 重新讀取人力庫</button>
+      </div>
+      <div class="row">
+        <input id="tp-name" placeholder="教師姓名" style="width:110px">
+        <select id="tp-role" onchange="suggestPoolBase()">
+          <option value="科任">科任</option><option value="導師">導師</option><option value="行政">行政</option><option value="教支人員">教支人員</option><option value="鐘點老師">鐘點老師</option>
+        </select>
+        <input id="tp-base" type="number" placeholder="基本節數" style="width:85px" value="20">
+        <select id="tp-band">
+          <option value="">偏好年段：不限</option>
+          <option value="low">偏好低年級</option>
+          <option value="mid">偏好中年級</option>
+          <option value="high">偏好高年級</option>
+        </select>
+        <select id="tp-special-room">
+          <option value="">預設專科教室：無</option>
+          <option value="自然711教室">自然711教室</option>
+          <option value="自然813教室">自然813教室</option>
+          <option value="自然632教室">自然632教室</option>
+          <option value="美勞712教室">美勞712教室</option>
+          <option value="美勞631教室">美勞631教室</option>
+          <option value="電腦333教室">電腦333教室（三、四年級）</option>
+          <option value="電腦845教室">電腦845教室（五、六年級）</option>
+        </select>
+        <input id="tp-specialty" placeholder="專長（自由文字，選填）" style="width:150px">
+        <button class="btn" id="tp-submit-btn" onclick="submitPoolTeacher()">新增到人力庫</button>
+        <button class="btn ghost" id="tp-cancel-btn" style="display:none" onclick="cancelPoolTeacherEdit()">取消編輯</button>
+      </div>
+      <div class="row" style="margin-top:4px;gap:16px;">
+        <label style="display:flex;align-items:center;gap:6px;font-family:'Noto Sans TC',sans-serif;font-size:14px;cursor:pointer;">
+          <input type="checkbox" id="tp-morning-only" style="width:auto;accent-color:var(--clay);">限上午排課
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;font-family:'Noto Sans TC',sans-serif;font-size:14px;cursor:pointer;">
+          <input type="checkbox" id="tp-concentrate-day" style="width:auto;accent-color:var(--clay);">課程集中同一天
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;font-family:'Noto Sans TC',sans-serif;font-size:14px;cursor:pointer;">
+          <input type="checkbox" id="tp-disabled" style="width:auto;accent-color:var(--rust);">停用（例如離職，之後學期清單不會再顯示）
+        </label>
+      </div>
+      <div class="small-note" style="margin-bottom:6px">預設不可排課時段：</div>
+      <div class="block-grid" id="tp-block-grid"></div>
+      <table id="tp-table" style="margin-top:12px"><thead><tr><th>姓名</th><th>職務</th><th>基本節數</th><th>偏好年段</th><th>預設專科教室</th><th>專長</th><th>狀態</th><th></th></tr></thead><tbody></tbody></table>
     </div>
   </div>
 
@@ -651,8 +708,10 @@ function initAppAfterAuth(){
   document.body.classList.remove('locked');
   populateYearSelect();
   buildBlockGrid();
+  buildBlockGrid('tp');
   renderTeacherTable(); refreshClassTeacherSelect(); renderClassTable(); renderSubjectTable(); renderAssignTable();
   loadFromCloud();
+  loadTeacherPool();
   document.getElementById('year-select').addEventListener('change', loadFromCloud);
   document.getElementById('term-select').addEventListener('change', loadFromCloud);
 }
@@ -990,6 +1049,39 @@ async function loadFromCloud(){
   }
 }
 
+/* ============ 老師人力庫（跨學期，獨立 Firestore 文件 teacherPool/main） ============ */
+async function loadTeacherPool(){
+  try{
+    const doc = await db.collection('teacherPool').doc('main').get();
+    if(doc.exists){
+      const data = doc.data();
+      teacherPool = data.teachers || [];
+      nextPoolTeacherId = data.nextPoolTeacherId || (teacherPool.length + 1);
+    } else {
+      teacherPool = [];
+      nextPoolTeacherId = 1;
+    }
+  }catch(e){
+    console.error(e);
+    setSaveStatus('人力庫讀取失敗：'+e.message, true);
+  }
+  renderTeacherPoolTable();
+}
+async function saveTeacherPoolToCloud(){
+  setSaveStatus('人力庫儲存中…');
+  try{
+    await db.collection('teacherPool').doc('main').set({
+      teachers: teacherPool,
+      nextPoolTeacherId,
+      updatedAt: new Date().toISOString(),
+    });
+    setSaveStatus('人力庫已儲存 ✓');
+  }catch(e){
+    console.error(e);
+    setSaveStatus('人力庫儲存失敗：'+e.message, true);
+  }
+}
+
 /* ============ 資料模型 ============ */
 let classes = [];     // {id, grade, name, teacher}
 let teachers = [];    // {id, name, role, base, cap}
@@ -998,6 +1090,12 @@ let schedules = {};   // classId -> { "day-period": {subject, teacherId, locked:
 let pulloutGroups = []; // [{id, name, subject, slots:['一-3','三-3'], classIds:[...]}]
 let pulloutNextId = 1;
 let motherTongueSchedule = {}; // "day-period" -> [{lang, group, teacher, location, notes}]
+
+// 老師人力庫：跨學期共用，獨立於任何一個學年度/學期（存在 Firestore teacherPool/main）。
+// 學期內的 teachers[] 若是從這裡勾選帶入的，會多一個 poolId 欄位指回這裡的 poolId，
+// 學期內的 id（t1、t2...）完全不變，assignments／schedules 都還是用學期內的 id，不受影響。
+let teacherPool = []; // {poolId, name, role, base, preferBand, blockedSlots, morningOnly, concentrateDay, specialRoom, specialty, disabled}
+let nextPoolTeacherId = 1;
 
 const DAYS = ['一','二','三','四','五'];
 const PERIODS = [1,2,3,4,5,6,7];
@@ -1514,8 +1612,12 @@ const panelsSchedule = [
   {key:'mothertongue', label:'⑧ 本土語課表'},
   {key:'reports', label:'⑨ 報表輸出'},
 ];
+const panelsPool = [
+  {key:'teacherpool', label:'老師人力庫'},
+];
 const navAssign = document.getElementById('nav-assign');
 const navSchedule = document.getElementById('nav-schedule');
+const navPool = document.getElementById('nav-pool');
 panelsAssign.forEach((p,i)=>{
   const b = document.createElement('button');
   b.textContent = p.label; b.dataset.key = p.key;
@@ -1529,12 +1631,19 @@ panelsSchedule.forEach((p)=>{
   b.onclick = ()=>showPanel(p.key);
   navSchedule.appendChild(b);
 });
+panelsPool.forEach((p)=>{
+  const b = document.createElement('button');
+  b.textContent = p.label; b.dataset.key = p.key;
+  b.onclick = ()=>showPanel(p.key);
+  navPool.appendChild(b);
+});
 function showPanel(key){
   document.querySelectorAll('.panel').forEach(p=>p.classList.toggle('active', p.dataset.panel===key));
   document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('active', b.dataset.key===key));
   if(key==='assign') { renderAssignTable(); renderTeacherAssignStats(); }
   if(key==='pullout') renderPulloutPanel();
   if(key==='mothertongue') renderMotherTonguePanel();
+  if(key==='teacherpool') renderTeacherPoolTable();
   if(key==='willingness') renderWillingnessTable();
   if(key==='teachers') refreshTeacherPickFromWillingness();
   if(key==='schedule'){ refreshClassSelect(); onClassChange(); renderOverview(); }
@@ -1650,33 +1759,36 @@ function renderClassTable(){
 }
 
 /* ============ 教師 CRUD + 匯入 ============ */
-function buildBlockGrid(){
-  const grid = document.getElementById('t-block-grid');
+function buildBlockGrid(prefix){
+  prefix = prefix || 't';
+  const grid = document.getElementById(prefix + '-block-grid');
   if(!grid) return;
   let html = '';
   DAYS.forEach(d=>{
     html += `<div class="block-cell"><strong>星期${d}</strong>`;
     PERIODS.forEach(p=>{
-      html += `<label><input type="checkbox" id="t-block-${d}-${p}">第${p}節</label>`;
+      html += `<label><input type="checkbox" id="${prefix}-block-${d}-${p}">第${p}節</label>`;
     });
     html += `</div>`;
   });
   grid.innerHTML = html;
   grid.dataset.built = '1';
 }
-function getBlockGridValue(){
+function getBlockGridValue(prefix){
+  prefix = prefix || 't';
   const result = [];
   DAYS.forEach(d=>{
     PERIODS.forEach(p=>{
-      if(document.getElementById(`t-block-${d}-${p}`)?.checked) result.push(`${d}-${p}`);
+      if(document.getElementById(`${prefix}-block-${d}-${p}`)?.checked) result.push(`${d}-${p}`);
     });
   });
   return result;
 }
-function setBlockGridValue(blocked){
+function setBlockGridValue(blocked, prefix){
+  prefix = prefix || 't';
   DAYS.forEach(d=>{
     PERIODS.forEach(p=>{
-      const el = document.getElementById(`t-block-${d}-${p}`);
+      const el = document.getElementById(`${prefix}-block-${d}-${p}`);
       if(el) el.checked = (blocked||[]).includes(`${d}-${p}`);
     });
   });
@@ -1746,6 +1858,103 @@ function countTeacherLoad(teacherId){
   });
   return n;
 }
+
+/* ============ 老師人力庫 CRUD ============ */
+let editingPoolTeacherId = null;
+function suggestPoolBase(){
+  const role = document.getElementById('tp-role').value;
+  const baseInput = document.getElementById('tp-base');
+  if(role==='科任') baseInput.value = 20;
+  else if(role==='導師') baseInput.value = 16;
+  else if(role==='鐘點老師') baseInput.value = 4;
+}
+function submitPoolTeacher(){
+  const name = document.getElementById('tp-name').value.trim();
+  const role = document.getElementById('tp-role').value;
+  const base = parseInt(document.getElementById('tp-base').value) || 0;
+  const preferBand = document.getElementById('tp-band').value;
+  const specialRoom = document.getElementById('tp-special-room').value;
+  const specialty = document.getElementById('tp-specialty').value.trim();
+  const morningOnly = document.getElementById('tp-morning-only').checked;
+  const concentrateDay = document.getElementById('tp-concentrate-day').checked;
+  const disabled = document.getElementById('tp-disabled').checked;
+  const blockedSlots = getBlockGridValue('tp');
+  if(!name){ alert('請輸入教師姓名'); return; }
+  if(editingPoolTeacherId){
+    const t = teacherPool.find(x=>x.poolId===editingPoolTeacherId);
+    if(t){
+      t.name=name; t.role=role; t.base=base; t.preferBand=preferBand;
+      t.specialRoom=specialRoom; t.specialty=specialty;
+      t.morningOnly=morningOnly; t.concentrateDay=concentrateDay;
+      t.blockedSlots=blockedSlots; t.disabled=disabled;
+    }
+    cancelPoolTeacherEdit();
+  } else {
+    const poolId = 'tp'+nextPoolTeacherId++;
+    teacherPool.push({poolId, name, role, base, preferBand, specialRoom, specialty, morningOnly, concentrateDay, blockedSlots, disabled});
+  }
+  document.getElementById('tp-name').value = '';
+  document.getElementById('tp-specialty').value = '';
+  document.getElementById('tp-morning-only').checked = false;
+  document.getElementById('tp-concentrate-day').checked = false;
+  document.getElementById('tp-disabled').checked = false;
+  setBlockGridValue([], 'tp');
+  renderTeacherPoolTable();
+  setSaveStatus('人力庫畫面已更新（尚未儲存到雲端，請按「💾 儲存人力庫到雲端」）');
+}
+function editPoolTeacher(poolId){
+  const t = teacherPool.find(x=>x.poolId===poolId); if(!t) return;
+  editingPoolTeacherId = poolId;
+  document.getElementById('tp-name').value = t.name;
+  document.getElementById('tp-role').value = t.role;
+  document.getElementById('tp-base').value = t.base;
+  document.getElementById('tp-band').value = t.preferBand||'';
+  document.getElementById('tp-special-room').value = t.specialRoom||'';
+  document.getElementById('tp-specialty').value = t.specialty||'';
+  document.getElementById('tp-morning-only').checked = !!t.morningOnly;
+  document.getElementById('tp-concentrate-day').checked = !!t.concentrateDay;
+  document.getElementById('tp-disabled').checked = !!t.disabled;
+  setBlockGridValue(t.blockedSlots||[], 'tp');
+  document.getElementById('tp-submit-btn').textContent = '更新人力庫資料';
+  document.getElementById('tp-cancel-btn').style.display = 'inline-block';
+}
+function cancelPoolTeacherEdit(){
+  editingPoolTeacherId = null;
+  document.getElementById('tp-submit-btn').textContent = '新增到人力庫';
+  document.getElementById('tp-cancel-btn').style.display = 'none';
+  document.getElementById('tp-name').value = '';
+  document.getElementById('tp-specialty').value = '';
+  document.getElementById('tp-morning-only').checked = false;
+  document.getElementById('tp-concentrate-day').checked = false;
+  document.getElementById('tp-disabled').checked = false;
+  setBlockGridValue([], 'tp');
+}
+function removePoolTeacher(poolId){
+  if(!confirm('確定要從人力庫刪除這位老師嗎？（只會刪除人力庫這筆資料，不會影響任何學期已經存在的老師資料）')) return;
+  teacherPool = teacherPool.filter(t=>t.poolId!==poolId);
+  renderTeacherPoolTable();
+  setSaveStatus('人力庫畫面已更新（尚未儲存到雲端，請按「💾 儲存人力庫到雲端」）');
+}
+function renderTeacherPoolTable(){
+  const tb = document.querySelector('#tp-table tbody');
+  if(!tb) return;
+  tb.innerHTML = '';
+  if(teacherPool.length===0){ tb.innerHTML = '<tr><td colspan="8" class="empty-state">人力庫目前是空的</td></tr>'; return; }
+  const bandText = {low:'低年級', mid:'中年級', high:'高年級', '':'不限'};
+  teacherPool.forEach(t=>{
+    const tr = document.createElement('tr');
+    if(t.disabled) tr.style.opacity = '0.5';
+    tr.innerHTML = `<td>${t.name}</td><td><span class="tag role-${t.role}">${t.role}</span></td><td>${t.base}</td>
+      <td>${bandText[t.preferBand||'']}</td>
+      <td>${t.specialRoom||'—'}</td>
+      <td>${t.specialty||'—'}</td>
+      <td>${t.disabled?'<span class="tag warn">已停用</span>':'使用中'}</td>
+      <td><button class="btn ghost" onclick="editPoolTeacher('${t.poolId}')">編輯</button>
+      <button class="btn danger" onclick="removePoolTeacher('${t.poolId}')">刪除</button></td>`;
+    tb.appendChild(tr);
+  });
+}
+
 let teacherRoleFilter = 'all';
 function filterTeacherRole(role, el){
   teacherRoleFilter = role;
@@ -3846,10 +4055,11 @@ function engine2_runSchedulingLoop(scheduleMode = 'full'){
 
         if(singleCands.length === 0){
           // 最後手段：放寬「同科目不同天」限制，再試一次
-          // Hard Constraint：everyday／everyday+1double（例如3-6年級國語）本來就是
-          // 「每天最多1節」的科目，不能因為這個最後手段就允許同一天出現兩節。
+          // Hard Constraint：只有純 'everyday'（例如3-6年級國語，一天最多1節）不能放寬。
+          // 'everyday+1double'（只有低年級國語用，4天1節+1天連2共6節）本來就需要
+          // 靠這個最後手段放第6節到已用過的那天，不能一起排除，否則低年級國語永遠排不進去。
           if(task.rule.spread !== 'onedouble' && task.rule.spread !== 'double+single' &&
-             task.rule.spread !== 'everyday' && task.rule.spread !== 'everyday+1double'){
+             task.rule.spread !== 'everyday'){
             singleCands = engine2_buildSingleCandidates(task, new Set());
           }
           if(singleCands.length === 0){
@@ -6307,10 +6517,11 @@ function scheduleOneSubjectForClass(classId, rule){
       if(single){ sch[single.key]={subject:rule.name,teacherId,locked:null}; placedCount++; }
       else {
         // 最後手段：放寬不同天限制（非連堂科目允許同天出現第二次）
-        // Hard Constraint：everyday／everyday+1double（例如3-6年級國語）每天最多1節，
-        // 不能被這個最後手段放寬成同一天兩節。
+        // Hard Constraint：只有純 'everyday'（例如3-6年級國語，一天最多1節）不能放寬。
+        // 'everyday+1double'（只有低年級國語用，4天1節+1天連2共6節）本來就需要
+        // 靠這個最後手段放第6節到已用過的那天，不能一起排除，否則低年級國語永遠排不進去。
         if(!rule.isPE && rule.spread!=='onedouble' && rule.spread!=='double+single' &&
-           rule.spread!=='everyday' && rule.spread!=='everyday+1double'){
+           rule.spread!=='everyday'){
           const relaxed = tryPlaceSingle(classId,rule.name,teacherId,rule.isPE,rule.isMain,rule.prefer,rule.fallback,new Set());
           if(relaxed){ sch[relaxed.key]={subject:rule.name,teacherId,locked:null}; placedCount++; }
           else break;
