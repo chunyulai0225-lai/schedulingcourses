@@ -220,6 +220,9 @@
     </select>
     <button class="btn secondary" onclick="loadFromCloud()">讀取此學期資料</button>
     <button class="btn" onclick="saveToCloud()">儲存目前資料</button>
+    <button class="btn secondary" onclick="exportDataJson()" title="把目前畫面上的資料下載成 JSON 備份檔">📤 匯出JSON</button>
+    <button class="btn secondary" onclick="document.getElementById('import-json-file').click()" title="從 JSON 備份檔還原到畫面（不會自動寫入雲端，確認後再按『儲存目前資料』）">📥 匯入JSON</button>
+    <input type="file" id="import-json-file" accept=".json,application/json" style="display:none" onchange="importDataJson(this)">
     <span id="save-status" class="sub" style="margin-left:6px"></span>
   </div>
 </header>
@@ -700,6 +703,75 @@ async function saveToCloud(){
     setSaveStatus('儲存失敗：'+e.message, true);
   }
 }
+/* ============ 匯出／匯入 JSON（備份、還原、除錯分析用） ============ */
+// 匯出的是「目前畫面上的資料」（含尚未儲存的修改），格式與雲端 scheduling 文件欄位一致
+function exportDataJson(){
+  try{
+    const docId = currentDocId();
+    const payload = {
+      _meta: { app: 'schedulingcourses', docId: docId, exportedAt: new Date().toISOString(), format: 1 },
+      classes, teachers, subjects, assignments, schedules, classRoomAssignment,
+      pulloutGroups, pulloutNextId, motherTongueSchedule, nextClassId, nextTeacherId
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {type:'application/json'});
+    const a = document.createElement('a');
+    const stamp = new Date().toISOString().slice(0,16).replace(/[:T]/g,'-');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'scheduling-' + docId + '-' + stamp + '.json';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(a.href), 1000);
+    setSaveStatus('已匯出 ✓ ('+a.download+')');
+  }catch(e){
+    console.error(e);
+    setSaveStatus('匯出失敗：'+e.message, true);
+  }
+}
+function importDataJson(input){
+  const file = input.files && input.files[0];
+  input.value = ''; // 允許重複選同一個檔案
+  if(!file) return;
+  const reader = new FileReader();
+  reader.onerror = ()=> setSaveStatus('讀檔失敗', true);
+  reader.onload = ()=>{
+    try{
+      const data = JSON.parse(reader.result);
+      if(!data || typeof data !== 'object' || !Array.isArray(data.classes) || !Array.isArray(data.teachers)){
+        alert('這個檔案看起來不是排課工作台匯出的資料（缺少 classes / teachers）。');
+        return;
+      }
+      const fromDoc = data._meta && data._meta.docId ? data._meta.docId : '未知';
+      const msg = '即將用檔案內容取代目前畫面上的資料。\n\n'
+        + '檔案來源學期：' + fromDoc + '\n'
+        + '目前選擇學期：' + currentDocId() + '\n'
+        + '班級 ' + data.classes.length + ' 個、教師 ' + data.teachers.length + ' 位\n\n'
+        + '匯入只更新畫面，不會自動寫入雲端；確認內容無誤後請再按「儲存目前資料」。\n'
+        + '（建議先按「匯出JSON」備份目前資料。）\n\n確定要匯入嗎？';
+      if(!confirm(msg)) return;
+      classes = data.classes || [];
+      teachers = data.teachers || [];
+      subjects = data.subjects || defaultSubjects();
+      assignments = data.assignments || {};
+      schedules = data.schedules || {};
+      classRoomAssignment = data.classRoomAssignment || {};
+      pulloutGroups = data.pulloutGroups || [];
+      pulloutNextId = data.pulloutNextId || (pulloutGroups.length+1);
+      motherTongueSchedule = data.motherTongueSchedule || {};
+      nextClassId = data.nextClassId || (classes.length+1);
+      nextTeacherId = data.nextTeacherId || (teachers.length+1);
+      if(pulloutGroups.length>0) applyPulloutGroups();
+      renderClassTable(); renderTeacherTable(); refreshClassTeacherSelect();
+      renderSubjectTable(); renderAssignTable(); refreshClassSelect(); onClassChange(); renderOverview();
+      refreshTeacherPickFromWillingness();
+      setSaveStatus('已匯入 ✓（尚未儲存到雲端，確認後請按「儲存目前資料」）');
+    }catch(e){
+      console.error(e);
+      alert('匯入失敗：' + e.message);
+      setSaveStatus('匯入失敗：'+e.message, true);
+    }
+  };
+  reader.readAsText(file, 'utf-8');
+}
+
 /* ============ 意願表參考（讀取自配課工具的 schoolYears collection） ============ */
 let willingnessDetailRows = []; // {teacher, category, subject, grade, hours, classNote}
 let willingnessTeacherMeta = {}; // teacher -> {identity, categories:[], overtimeWilling, ...}
