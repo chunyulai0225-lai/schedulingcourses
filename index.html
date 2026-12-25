@@ -220,6 +220,7 @@
     </select>
     <button class="btn secondary" onclick="loadFromCloud()">讀取此學期資料</button>
     <button class="btn" onclick="saveToCloud()">儲存目前資料</button>
+    <button class="btn secondary" onclick="openCopySemesterModal()" title="從另一個學期複製班級、老師、科目規則、配課、教室設定（不含課表）">📋 複製上學期資料</button>
     <button class="btn secondary" onclick="exportDataJson()" title="把目前畫面上的資料下載成 JSON 備份檔">📤 匯出JSON</button>
     <button class="btn secondary" onclick="document.getElementById('import-json-file').click()" title="從 JSON 備份檔還原到畫面（不會自動寫入雲端，確認後再按『儲存目前資料』）">📥 匯入JSON</button>
     <input type="file" id="import-json-file" accept=".json,application/json" style="display:none" onchange="importDataJson(this)">
@@ -611,6 +612,25 @@
   </div>
 </div>
 
+<div class="modal-bg" id="copy-semester-modal">
+  <div class="modal">
+    <h3>複製學期資料</h3>
+    <div class="hint">會複製：班級、老師、科目規則、配課、教室設定。<br>不會複製：課表、培力班設定、母語課表（新學期要重新排課）。</div>
+    <label>來源學年度／學期</label>
+    <div style="display:flex;gap:8px;">
+      <select id="copy-semester-year" style="flex:1;"></select>
+      <select id="copy-semester-term" style="flex:1;">
+        <option value="S1">第一學期</option>
+        <option value="S2">第二學期</option>
+      </select>
+    </div>
+    <div class="modal-actions">
+      <button class="btn secondary" onclick="closeCopySemesterModal()">取消</button>
+      <button class="btn" onclick="confirmCopySemester()">複製</button>
+    </div>
+  </div>
+</div>
+
 <script>
 /* ============ Firebase 初始化 ============ */
 const firebaseConfig = {
@@ -688,6 +708,76 @@ function populateYearSelect(){
   }
   sel.innerHTML = html;
 }
+
+/* ============ 複製學期資料 ============ */
+// 複製：班級、老師、科目規則、配課、教室設定。不複製：課表、培力班設定、母語課表（學期各自獨立）。
+// classId / teacherId 維持來源學期原本的編號，不重新編號，確保 assignments／classRoomAssignment 對得上。
+function openCopySemesterModal(){
+  const yearSel = document.getElementById('copy-semester-year');
+  const termSel = document.getElementById('copy-semester-term');
+  const curYear = parseInt(document.getElementById('year-select').value, 10);
+  const curTerm = document.getElementById('term-select').value;
+  // 預設帶入「前一學期」：本學期是S2→同年S1；本學期是S1→前一年S2
+  const defYear = curTerm === 'S2' ? curYear : curYear - 1;
+  const defTerm = curTerm === 'S2' ? 'S1' : 'S2';
+  let html = '';
+  for(let y = curYear - 3; y <= curYear + 1; y++){
+    html += `<option value="${y}" ${y===defYear?'selected':''}>${y}學年度</option>`;
+  }
+  yearSel.innerHTML = html;
+  termSel.value = defTerm;
+  document.getElementById('copy-semester-modal').classList.add('show');
+}
+function closeCopySemesterModal(){
+  document.getElementById('copy-semester-modal').classList.remove('show');
+}
+async function confirmCopySemester(){
+  const srcYear = document.getElementById('copy-semester-year').value;
+  const srcTerm = document.getElementById('copy-semester-term').value;
+  const srcDocId = `${srcYear}-${srcTerm}`;
+  const targetDocId = currentDocId();
+  if(srcDocId === targetDocId){
+    alert('來源學期跟目前選擇的學期相同，不需要複製。');
+    return;
+  }
+  try{
+    const doc = await db.collection('scheduling').doc(srcDocId).get();
+    if(!doc.exists){
+      alert('找不到「'+srcDocId+'」這個學期的資料，請確認學年度／學期是否正確、該學期是否已經儲存過。');
+      return;
+    }
+    const data = doc.data();
+    const srcClasses  = data.classes  || [];
+    const srcTeachers = data.teachers || [];
+
+    if(classes.length > 0 || teachers.length > 0){
+      const msg = '即將用「'+srcDocId+'」的資料，覆蓋目前「'+targetDocId+'」畫面上的班級、老師、科目規則、配課、教室設定。\n\n'
+        + '目前畫面上有 '+classes.length+' 個班級、'+teachers.length+' 位老師，複製後會被取代（課表、培力班設定、母語課表不受影響）。\n'
+        + '複製只更新畫面，不會自動寫入雲端；確認內容無誤後請再按「儲存目前資料」。\n'
+        + '（建議先按「匯出JSON」備份目前資料。）\n\n確定要複製嗎？';
+      if(!confirm(msg)) return;
+    }
+
+    classes = srcClasses;
+    teachers = srcTeachers;
+    subjects = data.subjects || defaultSubjects();
+    assignments = data.assignments || {};
+    classRoomAssignment = data.classRoomAssignment || {};
+    nextClassId = data.nextClassId || (classes.length + 1);
+    nextTeacherId = data.nextTeacherId || (teachers.length + 1);
+
+    renderClassTable(); renderTeacherTable(); refreshClassTeacherSelect();
+    renderSubjectTable(); renderAssignTable(); refreshClassSelect(); onClassChange(); renderOverview();
+    refreshTeacherPickFromWillingness();
+    closeCopySemesterModal();
+    setSaveStatus('已從 '+srcDocId+' 複製班級／老師／配課／教室設定 ✓（尚未儲存到雲端，確認後請按「儲存目前資料」）');
+  }catch(e){
+    console.error(e);
+    alert('複製失敗：'+e.message);
+    setSaveStatus('複製失敗：'+e.message, true);
+  }
+}
+
 async function saveToCloud(){
   setSaveStatus('儲存中…');
   try{
