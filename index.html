@@ -5103,9 +5103,17 @@ function engine2_smartSchedule(scheduleMode = 'full'){
     loopResult.placedCandidates
   );
 
+  // ── Step 5.5：整位老師重排（Phase 10）：Chain Move 救不回來的課，
+  //    把該老師整週的課一起重排
+  const reflowResult = engine2_teacherReflow(
+    repairResult.remainingFailedTasks,
+    loopResult.placedCandidates
+  );
+  console.log('[Engine2 Reflow] ' + JSON.stringify(reflowResult.reflowLog));
+
   // ── Step 6：Backtracking Engine（Phase 6）
   const btResult = engine2_backtrackingEngine(
-    repairResult.remainingFailedTasks,
+    reflowResult.remainingFailedTasks,
     loopResult.placedCandidates
   );
 
@@ -5425,6 +5433,204 @@ function engine2_repairEngineV2(failedTasksIn, placedCandidates){
 }
 
 /* ── End of Scheduling Engine 2.0 Phase 9 ── */
+
+/* ================================================================
+ * SCHEDULING ENGINE 2.0 — Phase 10: 整位老師重排（Teacher Reflow）
+ *
+ * 為什麼需要：
+ *   Chain Move 只會「小範圍搬幾堂課」。但像「節數滿載＋有不可排時段」的老師，
+ *   常常得把她整週的課一起重新排，才排得進最後幾班。人工調課時就是這樣做的。
+ *
+ * 做法：
+ *   對每位仍有「排不進去」課程的老師：
+ *   1. 把這位老師已排的所有課（引擎排的，不含鎖定／固定／培力班格）先拿起來
+ *   2. 連同排不進去的課，一起用「最少候選優先＋回溯搜尋」重新放回去
+ *   3. 全部放得進去 → 採用新排法；放不進去 → 完整還原，不影響原本結果
+ *
+ * 不改動 Phase 1–9 的任何函式；只在 engine2_smartSchedule 於 Repair 之後、
+ * Backtracking 之前多呼叫一次。
+ * ================================================================ */
+
+const ENGINE2_REFLOW_TIME_BUDGET = 20000; // ms，每位老師最多搜尋多久
+const ENGINE2_REFLOW_MAX_NODES   = 4000;  // 每位老師最多展開幾個搜尋節點
+const ENGINE2_REFLOW_BRANCH      = 6;     // 每個節點最多嘗試幾個候選（依分數由高到低）
+
+/** 依任務的 spread 與剩餘節數，產生「下一步」可放的候選格（與主排課迴圈規則一致） */
+function engine2_reflowCandidates(task){
+  const usedDays = engine2_getUsedDays(task);
+  const spread = task.rule && task.rule.spread;
+  if(spread === 'onedouble') return engine2_buildDoubleCandidates(task, usedDays);
+  if(spread === 'double+single'){
+    return task.remainingPeriods >= 2
+      ? engine2_buildDoubleCandidates(task, usedDays)
+      : engine2_buildSingleCandidates(task, usedDays);
+  }
+  return engine2_buildSingleCandidates(task, usedDays);
+}
+
+function engine2_reflowRemoveCells(c){
+  const sch = schedules[c.classId];
+  if(!sch) return;
+  delete sch[c.day + '-' + c.period];
+  if(c.isDouble && c.pairedPeriod) delete sch[c.day + '-' + c.pairedPeriod];
+}
+
+/**
+ * 對單一老師做整位重排。
+ * @returns {{success:boolean, reason:string, nodes:number, elapsedMs:number, movedCount:number}}
+ */
+function engine2_teacherReflowOne(teacherId, failedForTeacher, placedCandidates, precomputed, widenClasses){
+  const start    = Date.now();
+  const schedSnap = JSON.parse(JSON.stringify(schedules));
+  const pcSnap    = placedCandidates.slice();
+
+  // everyday+1double（低年級國語）有特殊的「加一節」處理，不納入重排
+  const isReflowable = function(rule){ return !(rule && rule.spread === 'everyday+1double'); };
+  if(failedForTeacher.some(function(f){ return !isReflowable(f.rule); })){
+    return {success:false, reason:'UNSUPPORTED_SPREAD', nodes:0, elapsedMs:0, movedCount:0};
+  }
+
+  // 1) 拿起這位老師已排的課
+  // widenClasses=true：連「失敗班級」其他老師的課也一起拿起來重排（解決班級自己沒有連堂空檔）
+  const failClassSet = new Set(failedForTeacher.map(function(f){ return f.classId; }));
+  const removed = placedCandidates.filter(function(pe){
+    if(!(pe.selected && pe.selected.candidate && isReflowable(pe.task && pe.task.rule))) return false;
+    const cd = pe.selected.candidate;
+    if(cd.teacherId === teacherId) return true;
+    return !!widenClasses && failClassSet.has(cd.classId);
+  });
+  removed.forEach(function(pe){ engine2_reflowRemoveCells(pe.selected.candidate); });
+
+  // 2) 依「班級＋科目」合併成任務
+  const groups = new Map();
+  const addToGroup = function(src, periods){
+    const tid = src.teacherId || teacherId;
+    const key = src.classId + '|' + src.subjectName + '|' + tid;
+    let g = groups.get(key);
+    if(!g){
+      g = {
+        classId: src.classId, subjectName: src.subjectName, teacherId: tid,
+        rule: src.rule, remainingPeriods: 0, alreadyPlaced: 0,
+        isTeacherBottleneck: src.isTeacherBottleneck || false,
+        teacherTotalLoad: src.teacherTotalLoad || 0,
+        teacherSubjectClassCount: src.teacherSubjectClassCount || 0,
+        candidateType: null, priority: 0,
+      };
+      groups.set(key, g);
+    }
+    g.remainingPeriods += periods;
+  };
+  removed.forEach(function(pe){
+    const c = pe.selected.candidate;
+    addToGroup(Object.assign({}, pe.task, {teacherId: c.teacherId}), c.isDouble ? 2 : 1);
+  });
+  failedForTeacher.forEach(function(f){ addToGroup(f, f.remainingPeriods); });
+  const tasks = Array.from(groups.values());
+  tasks.forEach(function(t){ t.alreadyPlaced = engine2_computeAlreadyPlaced(t.classId, t.subjectName); });
+
+  // 3) 回溯搜尋
+  let nodes = 0, stopped = false;
+  const deadEnds = {};
+  const stack = []; // {task, sel}
+  const dfs = function(){
+    if(Date.now() - start > ENGINE2_REFLOW_TIME_BUDGET || nodes >= ENGINE2_REFLOW_MAX_NODES){
+      stopped = true; return false;
+    }
+    nodes++;
+    const open = tasks.filter(function(t){ return t.remainingPeriods > 0; });
+    if(open.length === 0) return true;
+
+    // 最少候選優先；任何一個任務已無候選 → 此分支無解
+    let pick = null, pickList = null;
+    for(let i = 0; i < open.length; i++){
+      const list = engine2_reflowCandidates(open[i]);
+      if(list.length === 0){ deadEnds[open[i].classId + ' ' + open[i].subjectName] = (deadEnds[open[i].classId + ' ' + open[i].subjectName] || 0) + 1; return false; }
+      if(!pickList || list.length < pickList.length){ pick = open[i]; pickList = list; }
+    }
+
+    const ctx = engine2_buildContext(pick, precomputed);
+    const scored = pickList.map(function(c){
+      return {candidate: c, scoreResult: engine2_calculateCandidateScore(c, ctx)};
+    });
+    scored.sort(function(a, b){ return b.scoreResult.totalScore - a.scoreResult.totalScore; });
+    engine2_classifyCandidates(scored);
+
+    const limit = Math.min(scored.length, ENGINE2_REFLOW_BRANCH);
+    for(let i = 0; i < limit; i++){
+      const sel = scored[i];
+      engine2_placeTask(pick, sel);
+      stack.push({task: pick, sel: sel, snap: Object.assign({}, pick)});
+      if(dfs()) return true;
+      if(stopped) return false;
+      // 還原這一步
+      const last = stack.pop();
+      engine2_reflowRemoveCells(last.sel.candidate);
+      const n = last.sel.candidate.isDouble ? 2 : 1;
+      pick.remainingPeriods += n;
+      pick.alreadyPlaced    -= n;
+    }
+    return false;
+  };
+
+  const rootInfo = tasks.map(function(t){
+    return t.classId + ' ' + t.subjectName + ' 需' + t.remainingPeriods + '節/候選' + engine2_reflowCandidates(t).length;
+  });
+  const ok = dfs();
+  if(!ok){
+    engine2_restoreSchedFromSnap(schedSnap);
+    placedCandidates.length = 0;
+    pcSnap.forEach(function(e){ placedCandidates.push(e); });
+    return {success:false, reason: stopped ? 'SEARCH_LIMIT' : 'NO_SOLUTION',
+            nodes: nodes, elapsedMs: Date.now() - start, movedCount: 0, removedCount: removed.length, rootInfo: rootInfo, deadEnds: deadEnds};
+  }
+
+  // 4) 成功：更新 placedCandidates
+  const removedSet = new Set(removed);
+  for(let i = placedCandidates.length - 1; i >= 0; i--){
+    if(removedSet.has(placedCandidates[i])) placedCandidates.splice(i, 1);
+  }
+  stack.forEach(function(s){
+    placedCandidates.push({task: s.snap, selected: s.sel});
+  });
+  return {success:true, reason:null, nodes:nodes, elapsedMs: Date.now() - start, movedCount: removed.length};
+}
+
+/**
+ * 對所有「仍排不進去」的任務，依老師分組，各做一次整位重排。
+ * @returns {{remainingFailedTasks:Array, reflowLog:Array, repairedCount:number}}
+ */
+function engine2_teacherReflow(failedTasksIn, placedCandidates){
+  const reflowLog = [];
+  let remaining = failedTasksIn.slice();
+  let repairedCount = 0;
+  const byTeacher = new Map();
+  failedTasksIn.forEach(function(f){
+    if(!f.teacherId) return;
+    if(!byTeacher.has(f.teacherId)) byTeacher.set(f.teacherId, []);
+    byTeacher.get(f.teacherId).push(f);
+  });
+  byTeacher.forEach(function(list, teacherId){
+    const precomputed = engine2_precomputeTeacherMetrics();
+    let r = engine2_teacherReflowOne(teacherId, list, placedCandidates, precomputed, false);
+    let widened = false;
+    if(!r.success){
+      // 只動這位老師不夠 → 連失敗班級其他老師的課一起重排
+      const r2 = engine2_teacherReflowOne(teacherId, list, placedCandidates, precomputed, true);
+      r2.firstTry = r.reason; r = r2; widened = true;
+    }
+    reflowLog.push({teacherId: teacherId, widened: widened,
+      failedTasks: list.map(function(f){ return f.classId + ' ' + f.subjectName; }),
+      success: r.success, reason: r.reason, nodes: r.nodes, elapsedMs: r.elapsedMs, movedCount: r.movedCount,
+      removedCount: r.removedCount, rootInfo: r.rootInfo, deadEnds: r.deadEnds});
+    if(r.success){
+      repairedCount += list.length;
+      remaining = remaining.filter(function(f){ return list.indexOf(f) < 0; });
+    }
+  });
+  return {remainingFailedTasks: remaining, reflowLog: reflowLog, repairedCount: repairedCount};
+}
+
+/* ── End of Scheduling Engine 2.0 Phase 10 ── */
 
 
 
