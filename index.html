@@ -765,6 +765,15 @@ async function confirmCopySemester(){
     classRoomAssignment = data.classRoomAssignment || {};
     nextClassId = data.nextClassId || (classes.length + 1);
     nextTeacherId = data.nextTeacherId || (teachers.length + 1);
+    // 複製的班級在目前這個學期的 schedules 裡還沒有對應的空物件，
+    // 補上（跟「①班級設定」手動新增班級時的初始化方式一致），
+    // 否則畫面渲染課表格子時會讀到 undefined 而出錯。
+    classes.forEach(c=>{
+      if(!schedules[c.id]){
+        schedules[c.id] = {};
+        applyFixedSlots(c.id);
+      }
+    });
 
     renderClassTable(); renderTeacherTable(); refreshClassTeacherSelect();
     renderSubjectTable(); renderAssignTable(); refreshClassSelect(); onClassChange(); renderOverview();
