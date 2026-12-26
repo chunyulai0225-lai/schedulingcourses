@@ -5893,7 +5893,9 @@ function engine2_reflowRemoveCells(c){
  * 對單一老師做整位重排。
  * @returns {{success:boolean, reason:string, nodes:number, elapsedMs:number, movedCount:number}}
  */
-function engine2_teacherReflowOne(teacherId, failedForTeacher, placedCandidates, precomputed, widenClasses){
+function engine2_teacherReflowOne(teacherId, failedForTeacher, placedCandidates, precomputed, widenClasses, siblingClasses, budgetOverride){
+  const timeBudget = (budgetOverride && budgetOverride.timeBudget) || ENGINE2_REFLOW_TIME_BUDGET;
+  const maxNodes    = (budgetOverride && budgetOverride.maxNodes) || ENGINE2_REFLOW_MAX_NODES;
   const start    = Date.now();
   const schedSnap = JSON.parse(JSON.stringify(schedules));
   const pcSnap    = placedCandidates.slice();
@@ -5905,8 +5907,12 @@ function engine2_teacherReflowOne(teacherId, failedForTeacher, placedCandidates,
   }
 
   // 1) 拿起這位老師已排的課
-  // widenClasses=true：連「失敗班級」其他老師的課也一起拿起來重排（解決班級自己沒有連堂空檔）
+  // widenClasses=true：連「失敗班級」其他老師的課也一起拿起來重排（解決班級自己沒有連堂空檔）。
+  // siblingClasses：連「同老師、同科目」的姊妹班也一起納入（即使那些班這個科目沒有失敗）——
+  // 有些瓶頸其實是姊妹班自己的其他科目把整週填滿，才把這位老師能用的時段擠光，
+  // 光重排失敗班級自己的其他科目救不回來，要連姊妹班的其他科目一起鬆動才有機會。
   const failClassSet = new Set(failedForTeacher.map(function(f){ return f.classId; }));
+  if(siblingClasses) siblingClasses.forEach(function(cid){ failClassSet.add(cid); });
   const removed = placedCandidates.filter(function(pe){
     if(!(pe.selected && pe.selected.candidate && isReflowable(pe.task && pe.task.rule))) return false;
     const cd = pe.selected.candidate;
@@ -5947,7 +5953,7 @@ function engine2_teacherReflowOne(teacherId, failedForTeacher, placedCandidates,
   const deadEnds = {};
   const stack = []; // {task, sel}
   const dfs = function(){
-    if(Date.now() - start > ENGINE2_REFLOW_TIME_BUDGET || nodes >= ENGINE2_REFLOW_MAX_NODES){
+    if(Date.now() - start > timeBudget || nodes >= maxNodes){
       stopped = true; return false;
     }
     nodes++;
@@ -6025,12 +6031,27 @@ function engine2_teacherReflow(failedTasksIn, placedCandidates){
   });
   byTeacher.forEach(function(list, teacherId){
     const precomputed = engine2_precomputeTeacherMetrics();
-    let r = engine2_teacherReflowOne(teacherId, list, placedCandidates, precomputed, false);
-    let widened = false;
+    let r = engine2_teacherReflowOne(teacherId, list, placedCandidates, precomputed, false, null);
+    let widened = 'none';
     if(!r.success){
       // 只動這位老師不夠 → 連失敗班級其他老師的課一起重排
-      const r2 = engine2_teacherReflowOne(teacherId, list, placedCandidates, precomputed, true);
-      r2.firstTry = r.reason; r = r2; widened = true;
+      const r2 = engine2_teacherReflowOne(teacherId, list, placedCandidates, precomputed, true, null);
+      r2.firstTry = r.reason; r = r2; widened = 'class';
+    }
+    if(!r.success){
+      // 連失敗班級自己的其他科目都還不夠 → 再連「同老師、同科目」姊妹班的其他科目
+      // 一起納入重排範圍（即使姊妹班這科目本身沒失敗），讓搜尋有更多可動的空間。
+      const subjectNames = new Set(list.map(function(f){ return f.subjectName; }));
+      const siblingClasses = new Set();
+      subjectNames.forEach(function(subjName){
+        classes.forEach(function(c){
+          if(assignments[c.id + '|' + subjName] === teacherId) siblingClasses.add(c.id);
+        });
+      });
+      // 這一層是最後手段、很少觸發，可以給更久的搜尋時間（不影響其他正常案例的效能）
+      const r3 = engine2_teacherReflowOne(teacherId, list, placedCandidates, precomputed, true, siblingClasses,
+        {timeBudget: 60000, maxNodes: 20000});
+      r3.firstTry = r.reason; r = r3; widened = 'siblings';
     }
     reflowLog.push({teacherId: teacherId, widened: widened,
       failedTasks: list.map(function(f){ return f.classId + ' ' + f.subjectName; }),
