@@ -378,6 +378,13 @@
       <div class="small-note" style="margin-bottom:6px">預設不可排課時段：</div>
       <div class="block-grid" id="tp-block-grid"></div>
       <table id="tp-table" style="margin-top:12px"><thead><tr><th>姓名</th><th>職務</th><th>基本節數</th><th>偏好年段</th><th>預設專科教室</th><th>專長</th><th>狀態</th><th></th></tr></thead><tbody></tbody></table>
+
+      <h2 style="margin-top:28px">一次性移轉工具：從本學期教師名單建立人力庫</h2>
+      <div class="hint">掃描目前這個學期②教師設定裡的所有老師，抓出姓名很像、可能是同一人打字不一致的（例如「柯昭予」和「柯昭伃」），讓你先確認要用哪個正確寫法，確認後才會把名單寫進人力庫（人力庫裡已經有的同名老師不會重複加入）。這個工具只讀②教師設定，不會動它。</div>
+      <div class="row">
+        <button class="btn secondary" onclick="scanTeachersForPoolMigration()">🔍 掃描本學期教師名單</button>
+      </div>
+      <div id="tp-migration-result" style="margin-top:10px"></div>
     </div>
   </div>
 
@@ -2006,6 +2013,127 @@ function renderTeacherPoolTable(){
       <button class="btn danger" onclick="removePoolTeacher('${t.poolId}')">刪除</button></td>`;
     tb.appendChild(tr);
   });
+}
+
+/* ── 一次性移轉工具：從本學期教師名單建立人力庫（疑似重複姓名需人工確認） ── */
+let teacherPoolMigrationGroups = []; // [{names:[...], chosen:null}] 畫面渲染出來後供確認按鈕讀取
+
+function levenshteinDistance(a, b){
+  const m = a.length, n = b.length;
+  const dp = Array.from({length: m+1}, () => new Array(n+1).fill(0));
+  for(let i=0;i<=m;i++) dp[i][0] = i;
+  for(let j=0;j<=n;j++) dp[0][j] = j;
+  for(let i=1;i<=m;i++){
+    for(let j=1;j<=n;j++){
+      if(a[i-1]===b[j-1]) dp[i][j] = dp[i-1][j-1];
+      else dp[i][j] = 1 + Math.min(dp[i-1][j-1], dp[i-1][j], dp[i][j-1]);
+    }
+  }
+  return dp[m][n];
+}
+
+function scanTeachersForPoolMigration(){
+  const existingPoolNames = new Set(teacherPool.map(t=>t.name));
+  // 本學期的 distinct 姓名（排除人力庫裡已經有同名的，避免重複加入）
+  const distinctNames = Array.from(new Set(teachers.map(t=>t.name))).filter(n=>!existingPoolNames.has(n));
+
+  // 用姓名編輯距離做簡單分組：差1個字、長度相差不超過1，視為疑似同一人打字不一致
+  const used = new Array(distinctNames.length).fill(false);
+  const groups = [];
+  for(let i=0;i<distinctNames.length;i++){
+    if(used[i]) continue;
+    const group = [distinctNames[i]];
+    used[i] = true;
+    for(let j=i+1;j<distinctNames.length;j++){
+      if(used[j]) continue;
+      if(Math.abs(distinctNames[i].length - distinctNames[j].length) > 1) continue;
+      if(levenshteinDistance(distinctNames[i], distinctNames[j]) === 1){
+        group.push(distinctNames[j]);
+        used[j] = true;
+      }
+    }
+    groups.push({names: group, chosen: null});
+  }
+  teacherPoolMigrationGroups = groups;
+  renderTeacherPoolMigrationResult();
+}
+
+function renderTeacherPoolMigrationResult(){
+  const box = document.getElementById('tp-migration-result');
+  if(!box) return;
+  if(teacherPoolMigrationGroups.length===0){
+    box.innerHTML = '<div class="small-note">沒有掃描到可以新增的老師（可能全部都已經在人力庫裡了）。</div>';
+    return;
+  }
+  const ambiguous = teacherPoolMigrationGroups.filter(g=>g.names.length>=2);
+  const simple = teacherPoolMigrationGroups.filter(g=>g.names.length===1);
+  let html = '';
+  if(ambiguous.length>0){
+    html += `<div class="small-note" style="color:var(--rust);margin-bottom:6px">以下 ${ambiguous.length} 組姓名很像，可能是同一人打字不一致，請選一個正確寫法（或選「都是不同的人」）：</div>`;
+    ambiguous.forEach((g, gi)=>{
+      html += `<div class="row" style="flex-wrap:wrap;margin-bottom:6px;padding:8px;background:#fdf6ee;border-radius:8px">`;
+      g.names.forEach(n=>{
+        html += `<label style="display:flex;align-items:center;gap:4px;font-size:14px;cursor:pointer;margin-right:12px">
+          <input type="radio" name="tp-migrate-group-${gi}" value="${n}" style="width:auto">${n}</label>`;
+      });
+      html += `<label style="display:flex;align-items:center;gap:4px;font-size:14px;cursor:pointer">
+        <input type="radio" name="tp-migrate-group-${gi}" value="__keepall__" style="width:auto">這些都是不同的人，全部保留</label>`;
+      html += `</div>`;
+    });
+  }
+  if(simple.length>0){
+    html += `<div class="small-note" style="margin:10px 0 4px">以下 ${simple.length} 位沒有疑似重複，將直接加入人力庫：</div>
+      <div class="small-note">${simple.map(g=>g.names[0]).join('、')}</div>`;
+  }
+  html += `<div class="row" style="margin-top:12px"><button class="btn" onclick="confirmTeacherPoolMigration()">✅ 確認並加入人力庫</button></div>`;
+  box.innerHTML = html;
+}
+
+function confirmTeacherPoolMigration(){
+  const ambiguous = teacherPoolMigrationGroups.filter(g=>g.names.length>=2);
+  for(let gi=0; gi<ambiguous.length; gi++){
+    const picked = document.querySelector(`input[name="tp-migrate-group-${gi}"]:checked`);
+    if(!picked){ alert('還有疑似重複的姓名組還沒選擇，請每一組都選一個選項再確認。'); return; }
+  }
+  const finalNames = [];
+  let gi = 0;
+  teacherPoolMigrationGroups.forEach(g=>{
+    if(g.names.length===1){
+      finalNames.push(g.names[0]);
+    } else {
+      const picked = document.querySelector(`input[name="tp-migrate-group-${gi}"]:checked`).value;
+      if(picked==='__keepall__') g.names.forEach(n=>finalNames.push(n));
+      else finalNames.push(picked);
+      gi++;
+    }
+  });
+
+  let added = 0;
+  finalNames.forEach(name=>{
+    if(teacherPool.some(t=>t.name===name)) return; // 保險：人力庫已經有同名就不重複加入
+    // 從本學期資料裡挑一筆當作欄位來源：優先選已排課節數最多的那筆（代表資料比較完整）
+    const candidates = teachers.filter(t=>t.name===name);
+    let source = candidates[0];
+    let bestLoad = -1;
+    candidates.forEach(t=>{
+      const load = countTeacherLoad(t.id);
+      if(load > bestLoad){ bestLoad = load; source = t; }
+    });
+    const poolId = 'tp'+nextPoolTeacherId++;
+    teacherPool.push({
+      poolId, name, role: source.role, base: source.base, preferBand: source.preferBand||'',
+      specialRoom: '', specialty: '',
+      morningOnly: !!source.morningOnly, concentrateDay: !!source.concentrateDay,
+      blockedSlots: (source.blockedSlots||[]).slice(), disabled: false,
+    });
+    added++;
+  });
+
+  teacherPoolMigrationGroups = [];
+  document.getElementById('tp-migration-result').innerHTML = '';
+  renderTeacherPoolTable();
+  refreshTeacherPickFromPool();
+  setSaveStatus(`已加入 ${added} 位老師到人力庫（尚未儲存到雲端，請按「💾 儲存人力庫到雲端」）`);
 }
 
 let teacherRoleFilter = 'all';
