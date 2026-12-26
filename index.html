@@ -5893,7 +5893,9 @@ function engine2_reflowRemoveCells(c){
  * 對單一老師做整位重排。
  * @returns {{success:boolean, reason:string, nodes:number, elapsedMs:number, movedCount:number}}
  */
-function engine2_teacherReflowOne(teacherId, failedForTeacher, placedCandidates, precomputed, widenClasses, siblingClasses){
+function engine2_teacherReflowOne(teacherId, failedForTeacher, placedCandidates, precomputed, widenClasses, siblingClasses, budgetOverride){
+  const timeBudget = (budgetOverride && budgetOverride.timeBudget) || ENGINE2_REFLOW_TIME_BUDGET;
+  const maxNodes    = (budgetOverride && budgetOverride.maxNodes) || ENGINE2_REFLOW_MAX_NODES;
   const start    = Date.now();
   const schedSnap = JSON.parse(JSON.stringify(schedules));
   const pcSnap    = placedCandidates.slice();
@@ -5951,7 +5953,7 @@ function engine2_teacherReflowOne(teacherId, failedForTeacher, placedCandidates,
   const deadEnds = {};
   const stack = []; // {task, sel}
   const dfs = function(){
-    if(Date.now() - start > ENGINE2_REFLOW_TIME_BUDGET || nodes >= ENGINE2_REFLOW_MAX_NODES){
+    if(Date.now() - start > timeBudget || nodes >= maxNodes){
       stopped = true; return false;
     }
     nodes++;
@@ -6046,7 +6048,9 @@ function engine2_teacherReflow(failedTasksIn, placedCandidates){
           if(assignments[c.id + '|' + subjName] === teacherId) siblingClasses.add(c.id);
         });
       });
-      const r3 = engine2_teacherReflowOne(teacherId, list, placedCandidates, precomputed, true, siblingClasses);
+      // 這一層是最後手段、很少觸發，可以給更久的搜尋時間（不影響其他正常案例的效能）
+      const r3 = engine2_teacherReflowOne(teacherId, list, placedCandidates, precomputed, true, siblingClasses,
+        {timeBudget: 60000, maxNodes: 20000});
       r3.firstTry = r.reason; r = r3; widened = 'siblings';
     }
     reflowLog.push({teacherId: teacherId, widened: widened,
