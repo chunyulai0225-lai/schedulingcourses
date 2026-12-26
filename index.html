@@ -4023,7 +4023,7 @@ function engine2_resolveBottleneckDoubleSlots(pendingTasks, precomputed, placedC
       const scored = cands
         .map(c => ({ key: `${c.day}-${c.period}`, candidate: c, score: engine2_calculateCandidateScore(c, context).totalScore }))
         .sort((a, b) => b.score - a.score);
-      return { task, scored, matched: null };
+      return { task, context, scored, matched: null };
     });
 
     // Most-Constrained-First：候選數少的任務優先配對，提高整體成功率
@@ -4049,8 +4049,12 @@ function engine2_resolveBottleneckDoubleSlots(pendingTasks, precomputed, placedC
 
     taskCands.forEach(entry => {
       if(!entry.matched) return; // 配不到就維持原狀，交給主迴圈/修復引擎
-      engine2_placeTask(entry.task, entry.matched.candidate);
-      placedCandidates.push({ task: { ...entry.task }, selected: entry.matched.candidate });
+      // selected 必須是 { candidate, scoreResult } 形狀，跟主迴圈 engine2_selectBestCandidate
+      // 的回傳值一致，否則 Repair Engine（engine2_findRepairCandidates 等）讀取 placedCandidates
+      // 時會因為形狀不符而出錯。
+      const selected = engine2_selectBestCandidate([entry.matched.candidate], entry.context);
+      engine2_placeTask(entry.task, selected);
+      placedCandidates.push({ task: { ...entry.task }, selected });
       if(entry.task.rule.spread === 'onedouble'){
         fullyResolved.add(entry.task);
       } else {
