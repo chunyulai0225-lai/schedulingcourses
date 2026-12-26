@@ -3975,6 +3975,98 @@ function engine2_refreshCandidateTypes(tasks){
   });
 }
 
+/**
+ * 瓶頸老師連堂/雙連科目的「整體配對」預先排法（根本解，在主排課迴圈開始前執行）。
+ *
+ * 背景：若同一位老師同時教多個班的連堂科目（如自然科學、美勞），她能上連堂的
+ * 時段在扣掉年段時段封鎖／她自己的不可排時段／教室限制後，往往非常稀少。
+ * 若照原本「全校任務依 priority 一個個貪婪排」的方式處理，排到佇列後面的班級
+ * 可能會因為同一位老師的其他班已經把僅有的連堂格用掉而完全排不進去——
+ * 即使換一種分配順序其實每一班都排得進去（實測詹庭瑜自然科學 c19/c35 案例即是如此）。
+ *
+ * 做法：對每一位「同時有2個以上連堂/雙連任務」的老師，獨立做一次
+ * 二分圖最大配對（Kuhn's algorithm 的 augmenting path 寫法）：
+ *   - 左邊節點＝她的每一個連堂任務（classId+subjectName）
+ *   - 右邊節點＝該任務所有合法候選連堂格（以 day-period 當 key；
+ *     同一個 day-period 對不同任務而言，只要是同一位老師，就是同一個時間資源）
+ *   - 求「最大配對數」，保證只要存在一組可行分配，就一定找得到
+ *     （而不是像原本貪婪處理那樣，分配順序對了才會成功）。
+ *
+ * 配對成功的任務會直接把連堂部分寫入 schedules：
+ *   - onedouble：整個任務就此完成，呼叫端需把它從 pendingTasks 移除。
+ *   - double+single：只完成連堂部分，單堂部分仍交給主迴圈正常處理
+ *     （呼叫端需標記 task._doubleResolved = true，讓主迴圈跳過連堂步驟）。
+ * 配對失敗的任務維持原狀交給後面的主迴圈／修復引擎處理，不強制判死。
+ *
+ * @param {Task[]} pendingTasks
+ * @param {object} precomputed - engine2_precomputeTeacherMetrics() 的回傳值
+ * @param {object[]} placedCandidates - 主迴圈的 placedCandidates 陣列，會被就地 push
+ * @returns {Set<Task>} 已完全處理完畢（onedouble）、需要從 pendingTasks 移除的任務集合
+ */
+function engine2_resolveBottleneckDoubleSlots(pendingTasks, precomputed, placedCandidates){
+  const fullyResolved = new Set();
+  const groups = {};
+  pendingTasks.forEach(t => {
+    const spread = t.rule?.spread;
+    if(spread !== 'onedouble' && spread !== 'double+single') return;
+    if(!t.teacherId) return;
+    (groups[t.teacherId] = groups[t.teacherId] || []).push(t);
+  });
+
+  Object.values(groups).forEach(group => {
+    if(group.length < 2) return; // 只有1個任務不需要協調，交給一般流程即可
+    if(new Set(group.map(t => t.classId)).size < 2) return; // 同一班不算跨班搶資源
+
+    const context0 = precomputed; // 僅作參數命名清楚，實際仍用各 task 自己的 context
+    const taskCands = group.map(task => {
+      const context = engine2_buildContext(task, context0);
+      const cands = engine2_buildDoubleCandidates(task, new Set());
+      const scored = cands
+        .map(c => ({ key: `${c.day}-${c.period}`, candidate: c, score: engine2_calculateCandidateScore(c, context).totalScore }))
+        .sort((a, b) => b.score - a.score);
+      return { task, context, scored, matched: null };
+    });
+
+    // Most-Constrained-First：候選數少的任務優先配對，提高整體成功率
+    taskCands.sort((a, b) => a.scored.length - b.scored.length);
+
+    const slotOwner = new Map(); // day-period key -> taskEntry
+
+    function tryAssign(entry, visitedKeys){
+      for(const opt of entry.scored){
+        if(visitedKeys.has(opt.key)) continue;
+        visitedKeys.add(opt.key);
+        const owner = slotOwner.get(opt.key);
+        if(!owner || tryAssign(owner, visitedKeys)){
+          slotOwner.set(opt.key, entry);
+          entry.matched = opt;
+          return true;
+        }
+      }
+      return false;
+    }
+
+    taskCands.forEach(entry => tryAssign(entry, new Set()));
+
+    taskCands.forEach(entry => {
+      if(!entry.matched) return; // 配不到就維持原狀，交給主迴圈/修復引擎
+      // selected 必須是 { candidate, scoreResult } 形狀，跟主迴圈 engine2_selectBestCandidate
+      // 的回傳值一致，否則 Repair Engine（engine2_findRepairCandidates 等）讀取 placedCandidates
+      // 時會因為形狀不符而出錯。
+      const selected = engine2_selectBestCandidate([entry.matched.candidate], entry.context);
+      engine2_placeTask(entry.task, selected);
+      placedCandidates.push({ task: { ...entry.task }, selected });
+      if(entry.task.rule.spread === 'onedouble'){
+        fullyResolved.add(entry.task);
+      } else {
+        entry.task._doubleResolved = true;
+      }
+    });
+  });
+
+  return fullyResolved;
+}
+
 // ── 5. SchedulingLoop 主流程
 
 /**
@@ -4005,6 +4097,12 @@ function engine2_runSchedulingLoop(scheduleMode = 'full'){
   const placedCandidates = []; // 所有成功放入的 Candidate 記錄（供 Phase 5 Repair 使用）
   let processedCount = 0;
 
+  // Step 3.5（根本解）：瓶頸老師的連堂/雙連科目先整體配對，避免貪婪搶格
+  const bottleneckResolved = engine2_resolveBottleneckDoubleSlots(pendingTasks, precomputed, placedCandidates);
+  if(bottleneckResolved.size > 0){
+    pendingTasks = pendingTasks.filter(t => !bottleneckResolved.has(t));
+  }
+
   while(pendingTasks.length > 0){
     // Step 5：取出最高優先度的 Task
     const task = pendingTasks.shift();
@@ -4027,14 +4125,21 @@ function engine2_runSchedulingLoop(scheduleMode = 'full'){
 
     } else if(task.rule.spread === 'double+single'){
       // 自然科學：先放連堂（2節），再放單堂（1節）
-      const usedDays1 = engine2_getUsedDays(task);
-      const doubleCands = engine2_buildDoubleCandidates(task, usedDays1);
-      const bestDouble = engine2_selectBestCandidate(doubleCands, context);
-      if(!bestDouble){
-        taskFailed = true;
-      } else {
-        engine2_placeTask(task, bestDouble);
-        placedCandidates.push({ task: {...task}, selected: bestDouble });
+      // 若連堂部分已由 engine2_resolveBottleneckDoubleSlots 事先配對完成，跳過連堂步驟
+      let doubleOk = task._doubleResolved === true;
+      if(!doubleOk){
+        const usedDays1 = engine2_getUsedDays(task);
+        const doubleCands = engine2_buildDoubleCandidates(task, usedDays1);
+        const bestDouble = engine2_selectBestCandidate(doubleCands, context);
+        if(!bestDouble){
+          taskFailed = true;
+        } else {
+          engine2_placeTask(task, bestDouble);
+          placedCandidates.push({ task: {...task}, selected: bestDouble });
+          doubleOk = true;
+        }
+      }
+      if(doubleOk){
         // 連堂放好後，更新 usedDays，再放單堂
         const usedDays2 = engine2_getUsedDays(task);
         const singleCands = engine2_buildSingleCandidates(task, usedDays2);
