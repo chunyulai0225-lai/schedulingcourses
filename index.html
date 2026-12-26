@@ -277,7 +277,10 @@
       <div class="hint">職務類別只是帶入建議節數，可自行修改成任意數值。也可用CSV檔案批量匯入（格式：姓名,職務,基本節數，每行一位老師）。</div>
       <div class="row">
         <select id="t-pick-from-willingness" onchange="pickTeacherFromWillingness()" style="min-width:180px">
-          <option value="">— 選擇老師快速帶入編輯 —</option>
+          <option value="">— 選擇現有教師快速帶入 —</option>
+        </select>
+        <select id="t-pick-from-pool" onchange="pullTeacherFromPool()" style="min-width:180px">
+          <option value="">— 從老師人力庫勾選帶入 —</option>
         </select>
       </div>
       <div class="row">
@@ -294,6 +297,7 @@
         </select>
         <button class="btn" id="t-submit-btn" onclick="submitTeacher()">新增教師</button>
         <button class="btn ghost" id="t-cancel-btn" style="display:none" onclick="cancelTeacherEdit()">取消編輯</button>
+        <button class="btn secondary" id="t-push-pool-btn" style="display:none" onclick="pushTeacherToPool()">⬆️ 更新到人力庫</button>
       </div>
       <div class="row" style="margin-top:4px;gap:16px;">
         <label style="display:flex;align-items:center;gap:6px;font-family:'Noto Sans TC',sans-serif;font-size:14px;cursor:pointer;">
@@ -1066,6 +1070,7 @@ async function loadTeacherPool(){
     setSaveStatus('人力庫讀取失敗：'+e.message, true);
   }
   renderTeacherPoolTable();
+  refreshTeacherPickFromPool();
 }
 async function saveTeacherPoolToCloud(){
   setSaveStatus('人力庫儲存中…');
@@ -1645,7 +1650,7 @@ function showPanel(key){
   if(key==='mothertongue') renderMotherTonguePanel();
   if(key==='teacherpool') renderTeacherPoolTable();
   if(key==='willingness') renderWillingnessTable();
-  if(key==='teachers') refreshTeacherPickFromWillingness();
+  if(key==='teachers'){ refreshTeacherPickFromWillingness(); refreshTeacherPickFromPool(); }
   if(key==='schedule'){ refreshClassSelect(); onClassChange(); renderOverview(); }
   if(key==='reports'){ refreshReportSelectors(); }
 }
@@ -1837,11 +1842,13 @@ function editTeacher(id){
   setBlockGridValue(t.blockedSlots||[]);
   document.getElementById('t-submit-btn').textContent='更新教師';
   document.getElementById('t-cancel-btn').style.display='inline-block';
+  document.getElementById('t-push-pool-btn').style.display = t.poolId ? 'inline-block' : 'none';
 }
 function cancelTeacherEdit(){
   editingTeacherId = null;
   document.getElementById('t-submit-btn').textContent='新增教師';
   document.getElementById('t-cancel-btn').style.display='none';
+  document.getElementById('t-push-pool-btn').style.display='none';
   document.getElementById('t-name').value='';
   document.getElementById('t-morning-only').checked=false;
   document.getElementById('t-concentrate-day').checked=false;
@@ -1850,6 +1857,50 @@ function cancelTeacherEdit(){
 function removeTeacher(id){
   teachers = teachers.filter(t=>t.id!==id);
   renderTeacherTable(); renderAssignTable(); refreshClassTeacherSelect(); refreshTeacherPickFromWillingness();
+}
+/* ── 老師人力庫 ↔ 本學期②教師設定 雙向連動（Stage 2） ── */
+function refreshTeacherPickFromPool(){
+  const sel = document.getElementById('t-pick-from-pool');
+  if(!sel) return;
+  const active = teacherPool.filter(t=>!t.disabled);
+  sel.innerHTML = '<option value="">— 從老師人力庫勾選帶入 —</option>' +
+    active.map(t=>`<option value="${t.poolId}">${t.name}（${t.role}）${teachers.some(x=>x.poolId===t.poolId)?'　[已帶入]':''}</option>`).join('');
+}
+function pullTeacherFromPool(){
+  const poolId = document.getElementById('t-pick-from-pool').value;
+  if(!poolId) return;
+  document.getElementById('t-pick-from-pool').value = '';
+  const pt = teacherPool.find(x=>x.poolId===poolId);
+  if(!pt) return;
+  const existing = teachers.find(x=>x.poolId===poolId);
+  if(existing){
+    editTeacher(existing.id);
+    setSaveStatus(`「${pt.name}」本學期已經有了，直接帶入編輯畫面。`);
+    return;
+  }
+  const id = 't'+nextTeacherId++;
+  teachers.push({
+    id, name: pt.name, role: pt.role, base: pt.base, cap: pt.base+1,
+    preferBand: pt.preferBand||'', blockedSlots: (pt.blockedSlots||[]).slice(),
+    morningOnly: !!pt.morningOnly, concentrateDay: !!pt.concentrateDay,
+    poolId: pt.poolId,
+  });
+  renderTeacherTable(); renderAssignTable(); refreshClassTeacherSelect(); refreshTeacherPickFromWillingness(); refreshTeacherPickFromPool();
+  editTeacher(id);
+  setSaveStatus(`已從人力庫帶入「${pt.name}」，記得稍後儲存本學期資料。`);
+}
+function pushTeacherToPool(){
+  if(!editingTeacherId) return;
+  const t = teachers.find(x=>x.id===editingTeacherId); if(!t) return;
+  if(!t.poolId){ alert('這位老師不是從人力庫帶入的，無法更新到人力庫（請先到「老師人力庫」頁籤新增這位老師）。'); return; }
+  const pt = teacherPool.find(x=>x.poolId===t.poolId);
+  if(!pt){ alert('人力庫裡找不到對應的資料了（可能已被刪除）。'); return; }
+  if(!confirm(`確定要把「${t.name}」目前在本學期的設定（職務/基本節數/偏好年段/不可排課時段等）更新回人力庫嗎？`)) return;
+  pt.name = t.name; pt.role = t.role; pt.base = t.base; pt.preferBand = t.preferBand;
+  pt.blockedSlots = (t.blockedSlots||[]).slice();
+  pt.morningOnly = t.morningOnly; pt.concentrateDay = t.concentrateDay;
+  renderTeacherPoolTable(); refreshTeacherPickFromPool();
+  setSaveStatus(`已把「${t.name}」目前的設定更新到人力庫（尚未儲存到雲端，請到「老師人力庫」頁籤按「💾 儲存人力庫到雲端」）。`);
 }
 function countTeacherLoad(teacherId){
   let n=0;
@@ -1900,6 +1951,7 @@ function submitPoolTeacher(){
   document.getElementById('tp-disabled').checked = false;
   setBlockGridValue([], 'tp');
   renderTeacherPoolTable();
+  refreshTeacherPickFromPool();
   setSaveStatus('人力庫畫面已更新（尚未儲存到雲端，請按「💾 儲存人力庫到雲端」）');
 }
 function editPoolTeacher(poolId){
@@ -1933,6 +1985,7 @@ function removePoolTeacher(poolId){
   if(!confirm('確定要從人力庫刪除這位老師嗎？（只會刪除人力庫這筆資料，不會影響任何學期已經存在的老師資料）')) return;
   teacherPool = teacherPool.filter(t=>t.poolId!==poolId);
   renderTeacherPoolTable();
+  refreshTeacherPickFromPool();
   setSaveStatus('人力庫畫面已更新（尚未儲存到雲端，請按「💾 儲存人力庫到雲端」）');
 }
 function renderTeacherPoolTable(){
@@ -1985,7 +2038,8 @@ function renderTeacherTable(){
     const flags = [];
     if(t.morningOnly) flags.push('<span class="tag warn">限上午</span>');
     if(t.concentrateDay) flags.push('<span class="tag" style="background:#e6f0fb;color:#3a6aad;">集中同天</span>');
-    tr.innerHTML = `<td>${t.name}</td><td><span class="tag role-${t.role}">${t.role}</span>${flags.length?' '+flags.join(' '):''}</td><td>${t.base}</td><td>${t.cap}</td>
+    const poolBadge = t.poolId ? ' <span class="tag" style="background:#eef3e6;color:#5c7a3a;" title="來自老師人力庫">來自人力庫</span>' : '';
+    tr.innerHTML = `<td>${t.name}${poolBadge}</td><td><span class="tag role-${t.role}">${t.role}</span>${flags.length?' '+flags.join(' '):''}</td><td>${t.base}</td><td>${t.cap}</td>
       <td>${bandText[t.preferBand||'']}</td>
       <td style="${over?'color:var(--rust);font-weight:600':''}">${load} 節</td>
       <td style="font-size:12.5px;color:${blocked.length?'var(--rust)':'#aba68f'}">${blockedText}</td>
