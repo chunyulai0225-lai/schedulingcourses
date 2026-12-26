@@ -4010,11 +4010,15 @@ function engine2_resolveBottleneckDoubleSlots(pendingTasks, precomputed, placedC
     const spread = t.rule?.spread;
     if(spread !== 'onedouble' && spread !== 'double+single') return;
     if(!t.teacherId) return;
-    (groups[t.teacherId] = groups[t.teacherId] || []).push(t);
+    // 只針對「同一位老師教同一個科目、教多個不同班級」分組（真正的瓶頸情境），
+    // 避免誤把同一位老師教的不同連堂科目湊在一起做不必要的配對。
+    const key = `${t.teacherId}|${t.subjectName}`;
+    (groups[key] = groups[key] || []).push(t);
   });
 
   Object.values(groups).forEach(group => {
     if(group.length < 2) return; // 只有1個任務不需要協調，交給一般流程即可
+    if(new Set(group.map(t => t.classId)).size < 2) return; // 同一班不算跨班搶資源
 
     const context0 = precomputed; // 僅作參數命名清楚，實際仍用各 task 自己的 context
     const taskCands = group.map(task => {
@@ -4095,13 +4099,23 @@ function engine2_resolveBottleneckSingleSlots(pendingTasks, precomputed, placedC
   const groups = {};
   pendingTasks.forEach(t => {
     const spread = t.rule?.spread;
-    if(spread === 'onedouble' || spread === 'double+single' || spread === 'fixed') return;
+    // 排除連堂類（已由另一支函式處理）、fixed（非待排任務）、
+    // everyday／everyday+1double（有自己專用的「同天放寬」機制，不能被這裡的
+    // 「同任務內不可同天」邏輯誤判排除，否則會弄壞低年級國語等科目）。
+    if(spread === 'onedouble' || spread === 'double+single' || spread === 'fixed' ||
+       spread === 'everyday' || spread === 'everyday+1double') return;
     if(!t.teacherId) return;
-    (groups[t.teacherId] = groups[t.teacherId] || []).push(t);
+    // 關鍵：只針對「同一位老師教同一個科目、教多個不同班級」的真正瓶頸情境分組，
+    // 不能只用 teacherId 分組——否則會把「導師自己任教好幾個不同科目給自己班」
+    // 也錯誤地歸在一起搶位，那種情況本來就沒有跨班搶資源的問題，硬湊在一起
+    // 反而會干擾原本運作正常的機制（例如低年級國語的 everyday+1double 流程）。
+    const key = `${t.teacherId}|${t.subjectName}`;
+    (groups[key] = groups[key] || []).push(t);
   });
 
   Object.values(groups).forEach(group => {
     if(group.length < 2) return; // 只有1個任務不需要協調，交給一般流程即可
+    if(new Set(group.map(t => t.classId)).size < 2) return; // 同一班不算跨班搶資源
 
     const reservedSlots = new Set(); // 這位老師在這次預先搶位中已經用掉的 day-period
 
