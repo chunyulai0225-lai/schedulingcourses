@@ -4066,6 +4066,72 @@ function engine2_resolveBottleneckDoubleSlots(pendingTasks, precomputed, placedC
   return fullyResolved;
 }
 
+/**
+ * 瓶頸老師「單堂、需分散多天」科目的預先搶位（根本解延伸版，涵蓋 ndays:N 等單堂科目，
+ * 例如社會、生活、數學、英語、體育…任何需要同一位老師分散在不同天的單堂科目）。
+ *
+ * 背景：跟連堂科目（engine2_resolveBottleneckDoubleSlots）同樣的問題——同一位老師
+ * 若同時教好幾班同類型科目，她能用的時段會被全域貪婪優先序搶走，排到佇列後面的
+ * 班級可能因此完全排不進去，即使換個處理順序其實每班都排得進去
+ *（實測金紹敏社會 c39/c40/c41 案例即是如此：c39、c40 把她剩餘時段用到只剩需求數，
+ *  導致 c41 完全沒有可用時段）。
+ *
+ * 做法（簡化版搶位，不是完整的多單元二分圖配對，但已能解決絕大多數案例）：
+ * 對每位「同時有2個以上此類任務」的老師，先依「候選天數由少到多」排序
+ *（候選越少代表越難排，最先搶）；每個任務依序從自己的候選格裡
+ *（已排除同任務內同一天重複、也已排除同老師其他任務在這次預先搶位中搶走的格子）
+ * 盡量搶到 task.periods 個不同天的格子先放好。搶不滿的部分維持
+ * task.remainingPeriods > 0 不變，原封不動交給後面的主迴圈用原本機制繼續處理
+ *（relax-same-day 最後手段等保護機制都還在，不會因此喪失任何保護）。
+ *
+ * 不處理：onedouble／double+single（已由 engine2_resolveBottleneckDoubleSlots 處理）、
+ * fixed（本來就不是待排任務）。
+ *
+ * @param {Task[]} pendingTasks
+ * @param {object} precomputed
+ * @param {object[]} placedCandidates - 就地 push
+ */
+function engine2_resolveBottleneckSingleSlots(pendingTasks, precomputed, placedCandidates){
+  const groups = {};
+  pendingTasks.forEach(t => {
+    const spread = t.rule?.spread;
+    if(spread === 'onedouble' || spread === 'double+single' || spread === 'fixed') return;
+    if(!t.teacherId) return;
+    (groups[t.teacherId] = groups[t.teacherId] || []).push(t);
+  });
+
+  Object.values(groups).forEach(group => {
+    if(group.length < 2) return; // 只有1個任務不需要協調，交給一般流程即可
+
+    const reservedSlots = new Set(); // 這位老師在這次預先搶位中已經用掉的 day-period
+
+    const taskInfos = group.map(task => {
+      const context = engine2_buildContext(task, precomputed);
+      const cands = engine2_buildSingleCandidates(task, new Set())
+        .map(c => ({ key: `${c.day}-${c.period}`, day: c.day, candidate: c, score: engine2_calculateCandidateScore(c, context).totalScore }))
+        .sort((a, b) => b.score - a.score);
+      return { task, context, cands };
+    });
+
+    // 候選天數少的任務優先搶位
+    taskInfos.sort((a, b) => new Set(a.cands.map(c => c.day)).size - new Set(b.cands.map(c => c.day)).size);
+
+    taskInfos.forEach(info => {
+      const usedDaysThisTask = new Set();
+      for(const opt of info.cands){
+        if(info.task.remainingPeriods <= 0) break;
+        if(usedDaysThisTask.has(opt.day)) continue;
+        if(reservedSlots.has(opt.key)) continue;
+        const selected = engine2_selectBestCandidate([opt.candidate], info.context);
+        engine2_placeTask(info.task, selected);
+        placedCandidates.push({ task: { ...info.task }, selected });
+        reservedSlots.add(opt.key);
+        usedDaysThisTask.add(opt.day);
+      }
+    });
+  });
+}
+
 // ── 5. SchedulingLoop 主流程
 
 /**
@@ -4101,6 +4167,8 @@ function engine2_runSchedulingLoop(scheduleMode = 'full'){
   if(bottleneckResolved.size > 0){
     pendingTasks = pendingTasks.filter(t => !bottleneckResolved.has(t));
   }
+  // Step 3.6（根本解延伸）：瓶頸老師的單堂、需分散多天科目（ndays:N 等）也先搶位
+  engine2_resolveBottleneckSingleSlots(pendingTasks, precomputed, placedCandidates);
 
   while(pendingTasks.length > 0){
     // Step 5：取出最高優先度的 Task
