@@ -433,7 +433,9 @@
           <option value="">全部班別</option>
         </select>
         <button class="btn secondary" onclick="document.getElementById('import-assign-modal').classList.add('show')">📥 匯入配課表</button>
+        <button class="btn secondary" onclick="suggestAssignmentsFromWillingness()">💡 從配課輔助工具帶入建議</button>
       </div>
+      <div id="willingness-suggest-status" class="small-note" style="margin-top:-4px;margin-bottom:6px"></div>
       <div class="card" style="margin-top:12px;background:var(--sage-soft);border:none;padding:12px 16px;">
         <div class="small-note" style="margin-bottom:8px;color:var(--sage);font-weight:600;">教師節數統計（已配課節數 / 上限）</div>
         <div id="assign-teacher-stats" style="display:flex;flex-wrap:wrap;gap:8px;"></div>
@@ -1012,6 +1014,99 @@ function syncTeachersFromWillingness(silent){
   renderTeacherTable(); refreshClassTeacherSelect(); renderAssignTable(); refreshTeacherPickFromWillingness();
   if(!silent) alert(`同步完成，新增了 ${added} 位教師到②教師設定（已存在的老師不會被覆蓋）。`);
   return added;
+}
+
+/* ============ 配課建議：把配課輔助工具的「老師/科目/年級/節數」資料
+   轉成⑤配課的建議值（只填空白格，絕不覆蓋已經指定過的配課） ============ */
+const WILLINGNESS_SUBJECT_ALIAS = {
+  '自然':'自然科學','自然科學':'自然科學','美術':'美勞','美勞':'美勞','藝術':'美勞',
+  '綜合':'綜合活動','綜合活動':'綜合活動','社團':'社團活動','社團活動':'社團活動',
+  '校本':'校本主題','校本主題':'校本主題','資訊':'國際資訊交流','閱讀':'閱讀國際視野',
+  '文化':'國際文化探索','國語':'國語','數學':'數學','生活':'生活','社會':'社會',
+  '健康':'健康','體育':'體育','母語':'母語','英語':'英語','音樂':'音樂',
+};
+function willingnessGradeToNumber(text){
+  if(!text) return null;
+  const map = {一:'1', 二:'2', 三:'3', 四:'4', 五:'5', 六:'6'};
+  for(const ch of String(text)){
+    if(map[ch]) return map[ch];
+  }
+  return null;
+}
+function willingnessSubjectToSystemName(text){
+  if(!text) return null;
+  const t = String(text).trim();
+  if(WILLINGNESS_SUBJECT_ALIAS[t]) return WILLINGNESS_SUBJECT_ALIAS[t];
+  const exact = subjects.find(s=>s.name===t);
+  return exact ? exact.name : null;
+}
+function suggestAssignmentsFromWillingness(){
+  const statusEl = document.getElementById('willingness-suggest-status');
+  if(willingnessDetailRows.length===0){
+    const msg = '請先到④老師意願表參考讀取配課輔助工具的資料。';
+    if(statusEl) statusEl.textContent = msg; else alert(msg);
+    return;
+  }
+  // 只看科任類（導師自填科目已經由 classSelfFillSubjectNames 自動處理，不需要用這份資料猜）
+  const rows = willingnessDetailRows.filter(r=>r.category==='科任' && r.teacher && r.subject && r.grade);
+
+  // 依「年級＋科目」分組，收集這組有哪些老師（用來判斷是否唯一、不需要用猜的）
+  const byGradeSubject = new Map();
+  rows.forEach(r=>{
+    const gradeNum = willingnessGradeToNumber(r.grade);
+    const subjName = willingnessSubjectToSystemName(r.subject);
+    if(!gradeNum || !subjName) return;
+    const teacher = teachers.find(t=>t.name===r.teacher);
+    if(!teacher) return;
+    const key = `${gradeNum}|${subjName}`;
+    if(!byGradeSubject.has(key)) byGradeSubject.set(key, []);
+    byGradeSubject.get(key).push({teacherId: teacher.id, teacherName: teacher.name, classNote: r.classNote||''});
+  });
+
+  let filled = 0, ambiguousSkipped = 0, alreadySet = 0;
+  const ambiguousNotes = [];
+  byGradeSubject.forEach((entries, key)=>{
+    const [gradeNum, subjName] = key.split('|');
+    const classesOfGrade = classes.filter(c=>c.grade===gradeNum);
+    if(classesOfGrade.length===0) return;
+    const distinctTeachers = Array.from(new Set(entries.map(e=>e.teacherId)));
+
+    if(distinctTeachers.length===1){
+      // 唯一老師 → 這個年級所有還沒配課的班級都建議給這位老師
+      const teacherId = distinctTeachers[0];
+      classesOfGrade.forEach(c=>{
+        const akey = `${c.id}|${subjName}`;
+        if(assignments[akey]!==undefined){ alreadySet++; return; }
+        assignments[akey] = teacherId;
+        filled++;
+      });
+    } else {
+      // 有好幾位老師分同一年級同一科目，配課輔助工具沒有細到哪個老師教哪一班，
+      // 嘗試用備註文字裡有沒有提到班級名稱/班別字來判斷；判斷不出來的就跳過，交給你手動選。
+      entries.forEach(e=>{
+        const note = e.classNote;
+        if(!note){ return; }
+        const matchedClass = classesOfGrade.find(c=>note.includes(c.letter) || note.includes(fullClassName(c)));
+        if(matchedClass){
+          const akey = `${matchedClass.id}|${subjName}`;
+          if(assignments[akey]!==undefined){ alreadySet++; return; }
+          assignments[akey] = e.teacherId;
+          filled++;
+        }
+      });
+      const stillUnset = classesOfGrade.filter(c=>assignments[`${c.id}|${subjName}`]===undefined).length;
+      if(stillUnset>0){
+        ambiguousSkipped += stillUnset;
+        ambiguousNotes.push(`${gradeNum}年級${subjName}（${entries.map(e=>e.teacherName).join('、')}分教，還有${stillUnset}班無法判斷，請手動指定）`);
+      }
+    }
+  });
+
+  renderAssignTable();
+  renderTeacherAssignStats();
+  let msg = `已帶入 ${filled} 筆配課建議（已經指定過的 ${alreadySet} 筆不會被覆蓋）。`;
+  if(ambiguousSkipped>0) msg += ` 另有 ${ambiguousSkipped} 筆因為配課輔助工具沒有細到哪個老師教哪一班，無法自動判斷，請手動指定：${ambiguousNotes.join('；')}`;
+  if(statusEl) statusEl.textContent = msg; else alert(msg);
 }
 
 async function loadFromCloud(){
