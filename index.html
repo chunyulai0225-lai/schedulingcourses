@@ -6250,6 +6250,7 @@ function engine2_reflowRemoveCells(c){
 function engine2_teacherReflowOne(teacherId, failedForTeacher, placedCandidates, precomputed, widenClasses, siblingClasses, budgetOverride){
   const timeBudget = (budgetOverride && budgetOverride.timeBudget) || ENGINE2_REFLOW_TIME_BUDGET;
   const maxNodes    = (budgetOverride && budgetOverride.maxNodes) || ENGINE2_REFLOW_MAX_NODES;
+  const branchLimit = (budgetOverride && budgetOverride.branch) || ENGINE2_REFLOW_BRANCH;
   const start    = Date.now();
   const schedSnap = JSON.parse(JSON.stringify(schedules));
   const pcSnap    = placedCandidates.slice();
@@ -6329,7 +6330,7 @@ function engine2_teacherReflowOne(teacherId, failedForTeacher, placedCandidates,
     scored.sort(function(a, b){ return b.scoreResult.totalScore - a.scoreResult.totalScore; });
     engine2_classifyCandidates(scored);
 
-    const limit = Math.min(scored.length, ENGINE2_REFLOW_BRANCH);
+    const limit = Math.min(scored.length, branchLimit);
     for(let i = 0; i < limit; i++){
       const sel = scored[i];
       engine2_placeTask(pick, sel);
@@ -6406,6 +6407,14 @@ function engine2_teacherReflow(failedTasksIn, placedCandidates){
       const r3 = engine2_teacherReflowOne(teacherId, list, placedCandidates, precomputed, true, siblingClasses,
         {timeBudget: 60000, maxNodes: 20000});
       r3.firstTry = r.reason; r = r3; widened = 'siblings';
+      // SEARCH_LIMIT（不是 NO_SOLUTION）代表搜尋在同一段候選範圍內反覆卡死、沒真的找遍，
+      // 常見原因：某個任務需要排名較後面的候選才解得開，但每步只嘗試前 ENGINE2_REFLOW_BRANCH 名，
+      // 永遠搆不到。最後再試一次「每步候選全開」，用較短的時間/節點預算換取不被人為侷限。
+      if(!r.success && r.reason === 'SEARCH_LIMIT'){
+        const r4 = engine2_teacherReflowOne(teacherId, list, placedCandidates, precomputed, true, siblingClasses,
+          {timeBudget: 45000, maxNodes: 12000, branch: 999});
+        r4.firstTry = r.reason; r = r4; widened = 'siblings-wide';
+      }
     }
     reflowLog.push({teacherId: teacherId, widened: widened,
       failedTasks: list.map(function(f){ return f.classId + ' ' + f.subjectName; }),
