@@ -124,6 +124,9 @@
   .block-cell strong{color:var(--ink);margin-bottom:2px;}
   .block-cell label{display:flex;align-items:center;gap:3px;cursor:pointer;white-space:nowrap;}
   .block-cell input[type=checkbox]{width:auto;margin:0;}
+  .block-toggle{display:block;cursor:pointer;white-space:nowrap;padding:2px 6px;border-radius:5px;user-select:none;}
+  .block-toggle.block-hard{background:var(--rust);color:#fff;}
+  .block-toggle.block-soft{background:#f3d9a8;color:#8a5a1f;}
   .report-page{background:#fff;border:1px solid var(--line);border-radius:8px;padding:18px 20px;margin:16px 0;page-break-after:always;}
   .mt-cell-filled{background:#e8f4fd;border:1px solid #5ba3cc;}
   .mt-cell-break{background:var(--sage-soft);}
@@ -310,7 +313,7 @@
           課程集中同一天（盡量把這位老師的課排在同一天）
         </label>
       </div>
-      <div class="small-note" style="margin-bottom:6px">不可排課時段（因公假、輔導團、回診等不可抗力因素，勾選的時段自動排課不會排入）：</div>
+      <div class="small-note" style="margin-bottom:6px">不可排課時段（因公假、輔導團、回診等不可抗力因素）：點一下＝<span style="color:var(--rust);font-weight:600">硬性不可排</span>（絕對不排）、再點一下＝<span style="color:#8a5a1f;font-weight:600">可放寬</span>（平常不排，只有實在排不進去時才當最後手段用）、再點一下恢復可排。</div>
       <div class="block-grid" id="t-block-grid"></div>
       <div class="filebar">
         <input type="file" id="t-file" accept=".csv,.txt">
@@ -376,7 +379,7 @@
           <input type="checkbox" id="tp-disabled" style="width:auto;accent-color:var(--rust);">停用（例如離職，之後學期清單不會再顯示）
         </label>
       </div>
-      <div class="small-note" style="margin-bottom:6px">預設不可排課時段：</div>
+      <div class="small-note" style="margin-bottom:6px">預設不可排課時段：點一下＝<span style="color:var(--rust);font-weight:600">硬性不可排</span>、再點一下＝<span style="color:#8a5a1f;font-weight:600">可放寬</span>（最後手段才用）、再點一下恢復可排。</div>
       <div class="block-grid" id="tp-block-grid"></div>
       <table id="tp-table" style="margin-top:12px"><thead><tr><th>姓名</th><th>職務</th><th>基本節數</th><th>偏好年段</th><th>預設專科教室</th><th>專長</th><th>狀態</th><th></th></tr></thead><tbody></tbody></table>
 
@@ -1875,29 +1878,49 @@ function buildBlockGrid(prefix){
   DAYS.forEach(d=>{
     html += `<div class="block-cell"><strong>星期${d}</strong>`;
     PERIODS.forEach(p=>{
-      html += `<label><input type="checkbox" id="${prefix}-block-${d}-${p}">第${p}節</label>`;
+      const id = `${prefix}-block-${d}-${p}`;
+      html += `<label class="block-toggle" id="${id}" data-state="0" onclick="cycleBlockState(this)">第${p}節</label>`;
     });
     html += `</div>`;
   });
   grid.innerHTML = html;
   grid.dataset.built = '1';
 }
+// 三態循環：0=可排（預設） → 1=硬性不可排 → 2=可放寬不可排（最後手段才會用）→ 回到 0
+function cycleBlockState(el){
+  const next = (parseInt(el.dataset.state||'0') + 1) % 3;
+  el.dataset.state = String(next);
+  el.classList.remove('block-hard','block-soft');
+  if(next===1) el.classList.add('block-hard');
+  else if(next===2) el.classList.add('block-soft');
+}
 function getBlockGridValue(prefix){
   prefix = prefix || 't';
-  const result = [];
-  DAYS.forEach(d=>{
-    PERIODS.forEach(p=>{
-      if(document.getElementById(`${prefix}-block-${d}-${p}`)?.checked) result.push(`${d}-${p}`);
-    });
-  });
-  return result;
-}
-function setBlockGridValue(blocked, prefix){
-  prefix = prefix || 't';
+  const hard = [], soft = [];
   DAYS.forEach(d=>{
     PERIODS.forEach(p=>{
       const el = document.getElementById(`${prefix}-block-${d}-${p}`);
-      if(el) el.checked = (blocked||[]).includes(`${d}-${p}`);
+      if(!el) return;
+      if(el.dataset.state==='1') hard.push(`${d}-${p}`);
+      else if(el.dataset.state==='2') soft.push(`${d}-${p}`);
+    });
+  });
+  return {hard, soft};
+}
+function setBlockGridValue(hard, soft, prefix){
+  prefix = prefix || 't';
+  const hardSet = new Set(hard||[]);
+  const softSet = new Set(soft||[]);
+  DAYS.forEach(d=>{
+    PERIODS.forEach(p=>{
+      const el = document.getElementById(`${prefix}-block-${d}-${p}`);
+      if(!el) return;
+      const key = `${d}-${p}`;
+      const state = hardSet.has(key) ? '1' : (softSet.has(key) ? '2' : '0');
+      el.dataset.state = state;
+      el.classList.remove('block-hard','block-soft');
+      if(state==='1') el.classList.add('block-hard');
+      else if(state==='2') el.classList.add('block-soft');
     });
   });
 }
@@ -1914,23 +1937,23 @@ function submitTeacher(){
   const role = document.getElementById('t-role').value;
   const base = parseInt(document.getElementById('t-base').value)||0;
   const band = document.getElementById('t-band').value;
-  const blockedSlots = getBlockGridValue();
+  const {hard: blockedSlots, soft: softBlockedSlots} = getBlockGridValue();
   const morningOnly = document.getElementById('t-morning-only').checked;
   const concentrateDay = document.getElementById('t-concentrate-day').checked;
   if(!name){ alert('請輸入教師姓名'); return; }
   if(editingTeacherId){
     const t = teachers.find(x=>x.id===editingTeacherId);
     t.name=name; t.role=role; t.base=base; t.cap=base+1; t.preferBand=band;
-    t.blockedSlots=blockedSlots; t.morningOnly=morningOnly; t.concentrateDay=concentrateDay;
+    t.blockedSlots=blockedSlots; t.softBlockedSlots=softBlockedSlots; t.morningOnly=morningOnly; t.concentrateDay=concentrateDay;
     cancelTeacherEdit();
   } else {
     const id = 't'+nextTeacherId++;
-    teachers.push({id, name, role, base, cap:base+1, preferBand:band, blockedSlots, morningOnly, concentrateDay});
+    teachers.push({id, name, role, base, cap:base+1, preferBand:band, blockedSlots, softBlockedSlots, morningOnly, concentrateDay});
   }
   document.getElementById('t-name').value='';
   document.getElementById('t-morning-only').checked=false;
   document.getElementById('t-concentrate-day').checked=false;
-  setBlockGridValue([]);
+  setBlockGridValue([], []);
   renderTeacherTable(); renderAssignTable(); refreshClassTeacherSelect(); refreshTeacherPickFromWillingness();
 }
 function editTeacher(id){
@@ -1942,7 +1965,7 @@ function editTeacher(id){
   document.getElementById('t-band').value=t.preferBand||'';
   document.getElementById('t-morning-only').checked=!!t.morningOnly;
   document.getElementById('t-concentrate-day').checked=!!t.concentrateDay;
-  setBlockGridValue(t.blockedSlots||[]);
+  setBlockGridValue(t.blockedSlots||[], t.softBlockedSlots||[]);
   document.getElementById('t-submit-btn').textContent='更新教師';
   document.getElementById('t-cancel-btn').style.display='inline-block';
   document.getElementById('t-push-pool-btn').style.display = t.poolId ? 'inline-block' : 'none';
@@ -1955,7 +1978,7 @@ function cancelTeacherEdit(){
   document.getElementById('t-name').value='';
   document.getElementById('t-morning-only').checked=false;
   document.getElementById('t-concentrate-day').checked=false;
-  setBlockGridValue([]);
+  setBlockGridValue([], []);
 }
 function removeTeacher(id){
   teachers = teachers.filter(t=>t.id!==id);
@@ -1985,6 +2008,7 @@ function pullTeacherFromPool(){
   teachers.push({
     id, name: pt.name, role: pt.role, base: pt.base, cap: pt.base+1,
     preferBand: pt.preferBand||'', blockedSlots: (pt.blockedSlots||[]).slice(),
+    softBlockedSlots: (pt.softBlockedSlots||[]).slice(),
     morningOnly: !!pt.morningOnly, concentrateDay: !!pt.concentrateDay,
     poolId: pt.poolId,
   });
@@ -2001,6 +2025,7 @@ function pushTeacherToPool(){
   if(!confirm(`確定要把「${t.name}」目前在本學期的設定（職務/基本節數/偏好年段/不可排課時段等）更新回人力庫嗎？`)) return;
   pt.name = t.name; pt.role = t.role; pt.base = t.base; pt.preferBand = t.preferBand;
   pt.blockedSlots = (t.blockedSlots||[]).slice();
+  pt.softBlockedSlots = (t.softBlockedSlots||[]).slice();
   pt.morningOnly = t.morningOnly; pt.concentrateDay = t.concentrateDay;
   renderTeacherPoolTable(); refreshTeacherPickFromPool();
   setSaveStatus(`已把「${t.name}」目前的設定更新到人力庫（尚未儲存到雲端，請到「老師人力庫」頁籤按「💾 儲存人力庫到雲端」）。`);
@@ -2032,7 +2057,7 @@ function submitPoolTeacher(){
   const morningOnly = document.getElementById('tp-morning-only').checked;
   const concentrateDay = document.getElementById('tp-concentrate-day').checked;
   const disabled = document.getElementById('tp-disabled').checked;
-  const blockedSlots = getBlockGridValue('tp');
+  const {hard: blockedSlots, soft: softBlockedSlots} = getBlockGridValue('tp');
   if(!name){ alert('請輸入教師姓名'); return; }
   if(editingPoolTeacherId){
     const t = teacherPool.find(x=>x.poolId===editingPoolTeacherId);
@@ -2040,19 +2065,19 @@ function submitPoolTeacher(){
       t.name=name; t.role=role; t.base=base; t.preferBand=preferBand;
       t.specialRoom=specialRoom; t.specialty=specialty;
       t.morningOnly=morningOnly; t.concentrateDay=concentrateDay;
-      t.blockedSlots=blockedSlots; t.disabled=disabled;
+      t.blockedSlots=blockedSlots; t.softBlockedSlots=softBlockedSlots; t.disabled=disabled;
     }
     cancelPoolTeacherEdit();
   } else {
     const poolId = 'tp'+nextPoolTeacherId++;
-    teacherPool.push({poolId, name, role, base, preferBand, specialRoom, specialty, morningOnly, concentrateDay, blockedSlots, disabled});
+    teacherPool.push({poolId, name, role, base, preferBand, specialRoom, specialty, morningOnly, concentrateDay, blockedSlots, softBlockedSlots, disabled});
   }
   document.getElementById('tp-name').value = '';
   document.getElementById('tp-specialty').value = '';
   document.getElementById('tp-morning-only').checked = false;
   document.getElementById('tp-concentrate-day').checked = false;
   document.getElementById('tp-disabled').checked = false;
-  setBlockGridValue([], 'tp');
+  setBlockGridValue([], [], 'tp');
   renderTeacherPoolTable();
   refreshTeacherPickFromPool();
   setSaveStatus('人力庫畫面已更新（尚未儲存到雲端，請按「💾 儲存人力庫到雲端」）');
@@ -2069,7 +2094,7 @@ function editPoolTeacher(poolId){
   document.getElementById('tp-morning-only').checked = !!t.morningOnly;
   document.getElementById('tp-concentrate-day').checked = !!t.concentrateDay;
   document.getElementById('tp-disabled').checked = !!t.disabled;
-  setBlockGridValue(t.blockedSlots||[], 'tp');
+  setBlockGridValue(t.blockedSlots||[], t.softBlockedSlots||[], 'tp');
   document.getElementById('tp-submit-btn').textContent = '更新人力庫資料';
   document.getElementById('tp-cancel-btn').style.display = 'inline-block';
 }
@@ -2082,7 +2107,7 @@ function cancelPoolTeacherEdit(){
   document.getElementById('tp-morning-only').checked = false;
   document.getElementById('tp-concentrate-day').checked = false;
   document.getElementById('tp-disabled').checked = false;
-  setBlockGridValue([], 'tp');
+  setBlockGridValue([], [], 'tp');
 }
 function removePoolTeacher(poolId){
   if(!confirm('確定要從人力庫刪除這位老師嗎？（只會刪除人力庫這筆資料，不會影響任何學期已經存在的老師資料）')) return;
@@ -2220,7 +2245,8 @@ function confirmTeacherPoolMigration(){
       poolId, name, role: source.role, base: source.base, preferBand: source.preferBand||'',
       specialRoom: '', specialty: '',
       morningOnly: !!source.morningOnly, concentrateDay: !!source.concentrateDay,
-      blockedSlots: (source.blockedSlots||[]).slice(), disabled: false,
+      blockedSlots: (source.blockedSlots||[]).slice(),
+      softBlockedSlots: (source.softBlockedSlots||[]).slice(), disabled: false,
     });
     added++;
   });
@@ -2249,15 +2275,16 @@ function renderTeacherTable(){
     const load = countTeacherLoad(t.id);
     const over = load > t.cap;
     const blocked = t.blockedSlots||[];
-    let blockedText = '';
-    if(blocked.length===0){
-      blockedText = '—';
-    } else {
-      blockedText = blocked.map(s=>{
-        const [d, p] = s.split('-');
-        return `週${d}第${p}節`;
-      }).join('、');
-    }
+    const softBlocked = t.softBlockedSlots||[];
+    const blockedParts = blocked.map(s=>{
+      const [d, p] = s.split('-');
+      return `週${d}第${p}節`;
+    });
+    const softParts = softBlocked.map(s=>{
+      const [d, p] = s.split('-');
+      return `週${d}第${p}節（可放寬）`;
+    });
+    const blockedText = (blockedParts.concat(softParts)).join('、') || '—';
     const tr = document.createElement('tr');
     const flags = [];
     if(t.morningOnly) flags.push('<span class="tag warn">限上午</span>');
@@ -2266,7 +2293,7 @@ function renderTeacherTable(){
     tr.innerHTML = `<td>${t.name}${poolBadge}</td><td><span class="tag role-${t.role}">${t.role}</span>${flags.length?' '+flags.join(' '):''}</td><td>${t.base}</td><td>${t.cap}</td>
       <td>${bandText[t.preferBand||'']}</td>
       <td style="${over?'color:var(--rust);font-weight:600':''}">${load} 節</td>
-      <td style="font-size:12.5px;color:${blocked.length?'var(--rust)':'#aba68f'}">${blockedText}</td>
+      <td style="font-size:12.5px;color:${blocked.length?'var(--rust)':(softBlocked.length?'#8a5a1f':'#aba68f')}">${blockedText}</td>
       <td><button class="btn ghost" onclick="editTeacher('${t.id}')">編輯</button>
       <button class="btn danger" onclick="removeTeacher('${t.id}')">刪除</button></td>`;
     tb.appendChild(tr);
@@ -5341,7 +5368,7 @@ const ENGINE2_FAILURE_SUGGESTIONS = {
   ROOM_OVERLOADED:
     '確認教室的班級分配，將部分班級改用其他教室，或確認單雙週設定是否正確。',
   SUBJECT_IMPOSSIBLE:
-    '檢查②教師設定中「不可排課時段」是否過度封鎖；或確認科目規則是否與年段限制衝突。',
+    '檢查②教師設定中「不可排課時段」是否過度封鎖（可考慮把其中幾格從「硬性」改成「可放寬」，讓系統在真的沒辦法時當最後手段使用）；或確認科目規則是否與年段限制衝突。',
   NO_TEACHER:
     '在⑤配課頁面為此班的此科目指定授課老師後，重新排課。',
   TEACHER_CONFLICT:
@@ -5777,6 +5804,45 @@ function engine2_clearAndPrepareSched(){
  * @param {string} scheduleMode - 'full'（預設）或 'specialist'
  * @returns {Engine2Result}
  */
+/* ================================================================
+ * SCHEDULING ENGINE 2.0 — Phase 11: 可放寬不可排時段，最後手段
+ * 目標：教師設定的「可放寬」不可排時段，平常視同「硬性」一樣不可排
+ *       （isTeacherBlocked 預設就會擋掉），只有在 Repair/Reflow/
+ *       Backtracking 全部都救不回來時，才對該老師暫時放寬這些時段，
+ *       重新嘗試排入一次，排不進去就維持失敗。
+ * ================================================================ */
+const engine2SoftRelaxedTeachers = new Set();
+
+function engine2_softRelaxRetry(failedTasksIn, placedCandidates){
+  const remaining = [];
+  const relaxedLog = [];
+  const precomputed = engine2_precomputeTeacherMetrics();
+  failedTasksIn.forEach(function(task){
+    const t = teachers.find(function(x){ return x.id === task.teacherId; });
+    if(!t || !t.softBlockedSlots || t.softBlockedSlots.length === 0){
+      remaining.push(task);
+      return;
+    }
+    engine2SoftRelaxedTeachers.add(task.teacherId);
+    const context = engine2_buildContext(task, precomputed);
+    let guard = 0;
+    while(task.remainingPeriods > 0 && guard++ < 10){
+      const cands = engine2_reflowCandidates(task);
+      const best = engine2_selectBestCandidate(cands, context);
+      if(!best) break;
+      engine2_placeTask(task, best);
+      placedCandidates.push({task: Object.assign({}, task), selected: best});
+    }
+    engine2SoftRelaxedTeachers.delete(task.teacherId);
+    if(task.remainingPeriods > 0){
+      remaining.push(task);
+    } else {
+      relaxedLog.push({classId: task.classId, subjectName: task.subjectName, teacherId: task.teacherId, teacherName: t.name});
+    }
+  });
+  return {remainingFailedTasks: remaining, relaxedLog: relaxedLog};
+}
+
 function engine2_smartSchedule(scheduleMode = 'full'){
   const startTime = Date.now();
 
@@ -5809,9 +5875,18 @@ function engine2_smartSchedule(scheduleMode = 'full'){
     loopResult.placedCandidates
   );
 
+  // ── Step 6.5：可放寬不可排時段最後手段（Phase 11）
+  const softRelaxResult = engine2_softRelaxRetry(
+    btResult.remainingFailedTasks,
+    loopResult.placedCandidates
+  );
+  if(softRelaxResult.relaxedLog.length > 0){
+    console.log('[Engine2 SoftRelax] ' + JSON.stringify(softRelaxResult.relaxedLog));
+  }
+
   // ── Step 7：Failure Diagnosis + FailureReport（Phase 7）
   const failureReport = engine2_buildFailureReport({
-    failedTasks:      btResult.remainingFailedTasks,
+    failedTasks:      softRelaxResult.remainingFailedTasks,
     placedCandidates: loopResult.placedCandidates,
     repairLog:        repairResult.repairLog,
     backtrackLog:     btResult.backtrackLog,
@@ -5820,10 +5895,10 @@ function engine2_smartSchedule(scheduleMode = 'full'){
 
   // ── Engine2Result
   return {
-    success:          btResult.remainingFailedTasks.length === 0,
+    success:          softRelaxResult.remainingFailedTasks.length === 0,
     schedules,                                   // 全域課表（已就地更新）
     placedCandidates: loopResult.placedCandidates,
-    failedTasks:      btResult.remainingFailedTasks,
+    failedTasks:      softRelaxResult.remainingFailedTasks,
     repairLog:        repairResult.repairLog,
     backtrackLog:     btResult.backtrackLog,
     failureReport,
@@ -5836,6 +5911,7 @@ function engine2_smartSchedule(scheduleMode = 'full'){
       taskCount:        loopResult.taskCount,
       repairedCount:    repairResult.repairedCount,
       btBacktracked:    btResult.totalBacktracked,
+      softRelaxedCount: softRelaxResult.relaxedLog.length,
     },
   };
 }
@@ -6593,14 +6669,26 @@ function ruleFor(subjectName, grade){
 function isOccupied(classId, key){ return !!schedules[classId][key]; }
 function isMorning(p){ return p<=4; }
 
-function isTeacherBlocked(teacherId, day, period){
+// 硬性不可排：絕對不排，任何情況都不放寬
+function isHardTeacherBlocked(teacherId, day, period){
   if(!teacherId) return false;
   const t = teachers.find(x=>x.id===teacherId);
   if(!t) return false;
   // 限上午：第5節以後不排（期1-4節可排）
   if(t.morningOnly && period>=5) return true;
-  // 逐節不可排課時段
   if(t.blockedSlots && t.blockedSlots.includes(`${day}-${period}`)) return true;
+  return false;
+}
+// 可放寬不可排：平常視同不可排，只有在 engine2SoftRelaxedTeachers 標記該老師時才允許使用（最後手段）
+function isSoftTeacherBlocked(teacherId, day, period){
+  if(!teacherId) return false;
+  const t = teachers.find(x=>x.id===teacherId);
+  if(!t) return false;
+  return !!(t.softBlockedSlots && t.softBlockedSlots.includes(`${day}-${period}`));
+}
+function isTeacherBlocked(teacherId, day, period){
+  if(isHardTeacherBlocked(teacherId, day, period)) return true;
+  if(isSoftTeacherBlocked(teacherId, day, period) && !engine2SoftRelaxedTeachers.has(teacherId)) return true;
   return false;
 }
 function tryPlaceSingle(classId, subjectName, teacherId, isPE, isMain, preferList, fallback, usedDaysForSubject){
@@ -6976,6 +7064,7 @@ function checkAllConflicts(){
   if(classes.length===0){ alert('請先新增班級'); return; }
   const issues = [];
   const blockedViolations = [];
+  const softUsed = [];
   // 一般格子的教師衝堂
   classes.forEach(c=>{
     Object.entries(schedules[c.id]).forEach(([key, cell])=>{
@@ -6986,15 +7075,19 @@ function checkAllConflicts(){
         if(assignedId && hasFixedConflict(c.id, key, cell.subject, assignedId)){
           issues.push(`${fullClassName(c)}　星期${day}第${period}節　${cell.subject}　教師：${teacherName(assignedId)}（與其他班同時段衝堂）`);
         }
-        if(assignedId && isTeacherBlocked(assignedId, day, parseInt(period))){
+        if(assignedId && isHardTeacherBlocked(assignedId, day, parseInt(period))){
           blockedViolations.push(`${fullClassName(c)}　星期${day}第${period}節　${cell.subject}　教師：${teacherName(assignedId)}（這位老師此時段標記為不可排課）`);
+        } else if(assignedId && isSoftTeacherBlocked(assignedId, day, parseInt(period))){
+          softUsed.push(`${fullClassName(c)}　星期${day}第${period}節　${cell.subject}　教師：${teacherName(assignedId)}`);
         }
       } else if(cell.teacherId){
         if(hasConflict(c.id, key, cell.teacherId)){
           issues.push(`${fullClassName(c)}　星期${day}第${period}節　${cell.subject}　教師：${teacherName(cell.teacherId)}（與其他班同時段衝堂）`);
         }
-        if(isTeacherBlocked(cell.teacherId, day, parseInt(period))){
+        if(isHardTeacherBlocked(cell.teacherId, day, parseInt(period))){
           blockedViolations.push(`${fullClassName(c)}　星期${day}第${period}節　${cell.subject}　教師：${teacherName(cell.teacherId)}（這位老師此時段標記為不可排課）`);
+        } else if(isSoftTeacherBlocked(cell.teacherId, day, parseInt(period))){
+          softUsed.push(`${fullClassName(c)}　星期${day}第${period}節　${cell.subject}　教師：${teacherName(cell.teacherId)}`);
         }
       }
     });
@@ -7019,6 +7112,9 @@ function checkAllConflicts(){
     if(overloaded.length){
       msg += (msg?'\n\n':'') + `以下教師節數超過上限：\n` + overloaded.join('\n');
     }
+  }
+  if(softUsed.length){
+    msg += (msg?'\n\n':'') + `提醒：以下 ${softUsed.length} 處用到了老師「可放寬」時段（是系統在其他方式都排不進去時才會用的最後手段，不算錯誤，但建議留意）：\n` + softUsed.slice(0,20).join('\n');
   }
   alert(msg);
 }
