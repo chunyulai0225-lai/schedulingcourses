@@ -7060,6 +7060,51 @@ function diagnoseFail(classId, rule, teacherId){
   if(!teacherId) return '此科目尚未指定授課老師，建議先完成配課再重新排課';
   return `剩餘空格都在同一天，無法滿足「同科目不同天」規則`;
 }
+// 直接從目前課表實際內容判斷教室衝堂，不依賴 classRoomAssignment 快取
+// （手動調整課表、或某些排課流程漏掉教室指派邏輯時，用這個當最後一道防線）
+function detectRoomConflicts(){
+  const roomUsage = {}; // key: `${day}-${period}` -> [{classId, room, parity, subjectName, teacherName}]
+  classes.forEach(c=>{
+    const sch = schedules[c.id] || {};
+    Object.entries(sch).forEach(([key, cell])=>{
+      if(!cell || !cell.subject || !ROOM_SUBJECTS.includes(cell.subject)) return;
+      const teacherId = cell.teacherId || assignments[`${c.id}|${cell.subject}`];
+      if(!subjectNeedsRoom(cell.subject, teacherId)) return;
+      const tName = getTeacherName(teacherId);
+      let room = null, parity = null;
+      if(cell.subject==='自然科學'){
+        const fixed = NATURE_TEACHER_ROOM[tName];
+        if(fixed){ room = fixed.room; parity = fixed.parity; }
+        else {
+          const cached = classRoomAssignment[c.id] && classRoomAssignment[c.id]['自然科學'];
+          if(cached){ room = cached.room; parity = cached.parity; }
+        }
+      } else if(cell.subject==='美勞'){
+        room = ART_TEACHER_ROOM[tName] || null;
+      } else if(cell.subject==='國際資訊交流'){
+        room = COMPUTER_ROOMS[bandOf(c.grade)] || COMPUTER_ROOMS.mid;
+      }
+      if(!room) return; // 無法判定教室（例如美勞由導師自己上、不佔專科教室）就不列入檢查
+      if(!roomUsage[key]) roomUsage[key] = [];
+      roomUsage[key].push({classId: c.id, room, parity, subjectName: cell.subject, teacherName: tName});
+    });
+  });
+  const conflicts = [];
+  Object.entries(roomUsage).forEach(([key, list])=>{
+    const [day, period] = key.split('-');
+    for(let i=0; i<list.length; i++){
+      for(let j=i+1; j<list.length; j++){
+        const a = list[i], b = list[j];
+        if(a.room !== b.room) continue;
+        // 自然教室：同一間教室由單週老師、雙週老師輪流使用，單雙週不同不算衝堂
+        if(a.subjectName==='自然科學' && a.parity && b.parity && a.parity !== b.parity) continue;
+        const ca = classes.find(x=>x.id===a.classId), cb = classes.find(x=>x.id===b.classId);
+        conflicts.push(`星期${day}第${period}節　${a.room}　${fullClassName(ca)}（${a.teacherName}）與${fullClassName(cb)}（${b.teacherName}）同時使用`);
+      }
+    }
+  });
+  return conflicts;
+}
 function checkAllConflicts(){
   if(classes.length===0){ alert('請先新增班級'); return; }
   const issues = [];
@@ -7098,13 +7143,19 @@ function checkAllConflicts(){
     const load = countTeacherLoad(t.id);
     if(load > t.cap) overloaded.push(`${t.name}（${t.role}）：已排${load}節，超過上限${t.cap}節`);
   });
+  // 共用專科教室（自然/美勞/電腦）衝堂
+  const roomConflicts = detectRoomConflicts();
   let msg = '';
-  if(issues.length===0 && overloaded.length===0 && blockedViolations.length===0){
-    msg = '檢查完成，目前沒有發現任何教師衝堂、超鐘點或排到不可排課時段的狀況。';
+  if(issues.length===0 && overloaded.length===0 && blockedViolations.length===0 && roomConflicts.length===0){
+    msg = '檢查完成，目前沒有發現任何教師衝堂、教室衝堂、超鐘點或排到不可排課時段的狀況。';
   } else {
     if(issues.length){
       msg += `發現 ${issues.length} 處教師衝堂：\n` + issues.slice(0,20).join('\n');
       if(issues.length>20) msg += `\n…（還有 ${issues.length-20} 處，建議分年段個別檢查）`;
+    }
+    if(roomConflicts.length){
+      msg += (msg?'\n\n':'') + `發現 ${roomConflicts.length} 處專科教室衝堂：\n` + roomConflicts.slice(0,20).join('\n');
+      if(roomConflicts.length>20) msg += `\n…（還有 ${roomConflicts.length-20} 處）`;
     }
     if(blockedViolations.length){
       msg += (msg?'\n\n':'') + `發現 ${blockedViolations.length} 處排到老師標記不可排課的時段：\n` + blockedViolations.slice(0,20).join('\n');
